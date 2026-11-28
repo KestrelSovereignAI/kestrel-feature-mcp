@@ -1,0 +1,51 @@
+"""Registered OAuth profile for Google's official Workspace MCP resources."""
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import re
+
+from pydantic import SecretStr
+
+
+GOOGLE_ISSUER = "https://accounts.google.com"
+GOOGLE_AUTHORIZATION_ENDPOINT = GOOGLE_ISSUER + "/o/oauth2/v2/auth"
+GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+GOOGLE_CLIENT_SECRET_FILE = "KESTREL_MCP_GOOGLE_CLIENT_SECRET_FILE"
+GOOGLE_TOKEN_AUTH_METHOD = "client_secret_post"
+
+_WORKSPACE_SCOPES = {
+    "gmail": ("gmail.readonly", "gmail.labels.readonly", "gmail.metadata"),
+    "drive": ("drive.readonly", "drive.metadata.readonly"),
+    "docs": ("documents.readonly",),
+    "slides": ("presentations.readonly",),
+    "sheets": ("spreadsheets.readonly",),
+}
+WORKSPACE_SCOPES = {
+    f"https://{product}mcp.googleapis.com/mcp/v1": frozenset(
+        f"https://www.googleapis.com/auth/{scope}" for scope in scopes)
+    for product, scopes in _WORKSPACE_SCOPES.items()
+}
+
+
+@dataclass(frozen=True)
+class GoogleWorkspaceClient:
+    client_id: str
+    redirect_uri: str
+    secret: SecretStr = field(repr=False)
+
+    @classmethod
+    def from_registration(cls, client_id: str, redirect_uri: str):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.apps\.googleusercontent\.com", client_id):
+            raise ValueError("Google Workspace requires a registered Google OAuth client ID")
+        path = os.environ.get(GOOGLE_CLIENT_SECRET_FILE)
+        if not path:
+            raise ValueError(f"Configure the Google client secret with {GOOGLE_CLIENT_SECRET_FILE}")
+        try:
+            with Path(path).open("rb") as source:
+                secret = source.read(513).decode("ascii").removesuffix("\n")
+        except (OSError, UnicodeError, ValueError):
+            raise ValueError("The registered Google client secret file could not be read") from None
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", secret):
+            raise ValueError("The registered Google client secret file is invalid")
+        return cls(client_id, redirect_uri, SecretStr(secret))

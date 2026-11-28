@@ -17,6 +17,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ._lifecycle import run_cleanup_steps
 from .connection import connection_lifecycle
 from .connector_catalog import ConnectorPreset
+from .google_workspace import (
+    GOOGLE_AUTHORIZATION_ENDPOINT, GOOGLE_ISSUER, WORKSPACE_SCOPES, GoogleWorkspaceClient,
+)
 from .oauth_acquisition import AuthorizationOperation
 from .oauth_credentials import OAuthConnectionCredential
 from .oauth_grants import OAuthGrantRejected, OAuthGrantStore, OAuthRefreshPending
@@ -82,6 +85,27 @@ class OAuthRuntime:
     def _name(self, server_url, principal_id):
         return remote_name_for_url(server_url, self.feature._connection_owner_did(), principal_id=principal_id)
 
+    @staticmethod
+    def _registration(server_url, identity):
+        return next((client for client in identity.get('registered_clients', ())
+                     if server_url in client['server_urls']), None)
+
+    @classmethod
+    def _google_client(cls, server_url, identity):
+        registration = cls._registration(server_url, identity)
+        if server_url not in WORKSPACE_SCOPES and registration is None:
+            return None
+        if (server_url not in WORKSPACE_SCOPES or registration is None
+                or registration['issuer'] != GOOGLE_ISSUER
+                or registration['authorization_endpoint'] != GOOGLE_AUTHORIZATION_ENDPOINT
+                or registration['resource_parameter'] is not False):
+            raise GrantRejected('Configure the host registration for this official Google Workspace resource')
+        try:
+            return GoogleWorkspaceClient.from_registration(registration['client_id'],
+                identity['client_document']['redirect_uris'][0])
+        except ValueError as error:
+            raise GrantRejected(str(error)) from None
+
     async def task_grant_binding(self, lease, check, *, pace):
         """Open the grant selected by authenticated Task custody."""
         self._require_open()
@@ -123,11 +147,12 @@ class OAuthRuntime:
 
         snapshot = await require_current_grant()
         binding = snapshot.binding
+        identity = policy.model_dump(mode='json') | {'client_document': policy.client_document()}
         if (binding.server_url != original_url or connection != locator.connection_name
                 or self._name(binding.server_url, locator.principal_digest) != connection
-                or remote_owner(connection) != locator.owner or binding.client_id != policy.client_id
-                or binding.redirect_uri != policy.redirect_uri):
+                or remote_owner(connection) != locator.owner or not self._identity_matches(binding, identity)):
             raise TaskObservationBlocked('authorization_changed', 'The original MCP Task OAuth resource identity changed')
+        google = self._google_client(original_url, identity)
 
         original = await read_original_tokens(snapshot)
         needs_refresh = original.is_expired(time.time())
@@ -136,8 +161,8 @@ class OAuthRuntime:
         if pace:
             await lease.pace()
         if needs_refresh:
-            refresh = OAuthRefresher(store, policy.model_dump(mode='json'),
-                close_seconds=self.settings.close_seconds, remaining_seconds=lease.remaining_seconds)
+            refresh = OAuthRefresher(store, identity, close_seconds=self.settings.close_seconds,
+                remaining_seconds=lease.remaining_seconds, google=google)
             try:
                 await refresh.run(snapshot, check)
             except GrantRejected as error:
@@ -172,11 +197,16 @@ class OAuthRuntime:
             raise GrantRejected('The original OAuth handle is already owned')
         document = identity['client_document']
         store = self._store(identity)
-        name = self._name(value['server_url'], context.principal_id)
+        server_url = value['server_url']
+        scopes = frozenset(value['scopes'])
+        google = self._google_client(server_url, identity)
+        if google is not None and not scopes <= WORKSPACE_SCOPES[server_url]:
+            raise GrantRejected('Select only the approved read scopes for this Google Workspace service')
+        name = self._name(server_url, context.principal_id)
         operation = AuthorizationOperation(authorization_handle, store,
             agent_did=self.feature._connection_owner_did(), principal_id=context.principal_id,
-            connection_id=name, server_url=value['server_url'], scopes=frozenset(value['scopes']),
-            identity=ClientIdentity(document['client_id'], document['redirect_uris'][0]),
+            connection_id=name, server_url=server_url, scopes=scopes,
+            identity=google or ClientIdentity(document['client_id'], document['redirect_uris'][0]),
             budgets=identity, check=check, expected=None,
             acknowledge_unknown=value['acknowledge_unknown'], close_seconds=self.settings.close_seconds)
         # Register the original handle before any awaited metadata or network work.
@@ -220,11 +250,19 @@ class OAuthRuntime:
             await owner.operation.retire()
             del self._operations[handle]
 
-    @staticmethod
-    def _identity_matches(binding, identity):
+    @classmethod
+    def _identity_matches(cls, binding, identity):
         document = identity['client_document']
-        return (binding.client_id == document['client_id']
-            and [binding.redirect_uri] == document['redirect_uris'])
+        registration = cls._registration(binding.server_url, identity)
+        if registration is not None or binding.server_url in WORKSPACE_SCOPES:
+            return (registration is not None and binding.server_url in WORKSPACE_SCOPES
+                and registration['authorization_endpoint'] == GOOGLE_AUTHORIZATION_ENDPOINT
+                and registration['resource_parameter'] is False
+                and binding.issuer == registration['issuer'] == GOOGLE_ISSUER
+                and binding.client_id == registration['client_id'] and binding.resource == binding.server_url
+                and binding.scopes <= WORKSPACE_SCOPES[binding.server_url]
+                and [binding.redirect_uri] == document['redirect_uris'])
+        return binding.client_id == document['client_id'] and [binding.redirect_uri] == document['redirect_uris']
 
     def _status(self, snapshot, identity):
         binding = snapshot.binding
@@ -292,6 +330,7 @@ class OAuthRuntime:
         snapshot = await self._snapshot(store, context, name, check)
         if not self._identity_matches(snapshot.binding, identity):
             raise GrantRejected('The OAuth client identity changed; new authorization is required')
+        google = self._google_client(snapshot.binding.server_url, identity)
         if snapshot.state != 'active':
             raise GrantRejected('This OAuth grant requires new authorization or explicit local disconnect')
         if self.settings.close_seconds >= identity['lease_seconds']:
@@ -320,7 +359,7 @@ class OAuthRuntime:
 
             credential = OAuthConnectionCredential(store, snapshot, lease, identity,
                 close_seconds=self.settings.close_seconds,
-                withdraw=withdraw)
+                withdraw=withdraw, google=google)
             self._credentials[name] = credential
             self._resource_rejections.pop(name, None)
             ready = False

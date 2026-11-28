@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from hmac import compare_digest
 import json
 import math
 import sys
@@ -39,6 +40,11 @@ from mcp_types import (
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
 from mcp.shared.auth_utils import check_resource_allowed, resource_url_from_server_url
 from pydantic import ValidationError
+
+from .google_workspace import (
+    GOOGLE_AUTHORIZATION_ENDPOINT, GOOGLE_ISSUER, GOOGLE_TOKEN_AUTH_METHOD,
+    GOOGLE_TOKEN_ENDPOINT, WORKSPACE_SCOPES, GoogleWorkspaceClient,
+)
 
 DEFAULT_RESPONSE_MAX_BYTES = 65536
 _DISCOVERY = DiscoverRequest(params=RequestParams(_meta={
@@ -216,18 +222,25 @@ async def _public_discovery_result(response, limit):
 
 async def validate_token_request(request, selected, *, grant_type):
     if request.method != "POST" or request.headers.get("Authorization"):
-        raise GrantRejected("Token exchange requires the approved public-client attempt")
+        raise GrantRejected("Token exchange requires the approved client attempt")
     try:
         body = (await request.aread()).decode("ascii")
     except UnicodeDecodeError:
         raise GrantRejected("Malformed OAuth request parameters") from None
     fields = _fields(body, limit=8)
-    required = {"client_id": [selected.client_id], "resource": [selected.resource],
-                "grant_type": [grant_type]}
+    required = {"client_id": [selected.client_id], "grant_type": [grant_type]}
+    if selected.google is None:
+        required["resource"] = [selected.resource]
+    else:
+        candidate = fields.get("client_secret", [""])[0]
+        if not candidate.isascii() or not compare_digest(candidate, selected.google.secret.get_secret_value()):
+            raise GrantRejected("Token request did not authenticate the registered client")
     if (any(fields.get(key) != value for key, value in required.items())
             or any(len(value) != 1 for value in fields.values())):
         raise GrantRejected("Native token request changed its approved binding")
-    allowed = {"grant_type", "client_id", "resource", "scope"}
+    allowed = set(required) | {"scope"}
+    if selected.google is not None:
+        allowed.add("client_secret")
     if grant_type == "authorization_code":
         allowed |= {"code", "code_verifier", "redirect_uri"}
         if (fields.get("redirect_uri") != [selected.redirect_uri]
@@ -240,7 +253,7 @@ async def validate_token_request(request, selected, *, grant_type):
     else:
         raise GrantRejected("Unsupported OAuth token role")
     if set(fields) - allowed:
-        raise GrantRejected("Native token request contains fields outside this public client profile")
+        raise GrantRejected("Native token request contains fields outside this client profile")
     if frozenset(fields.get("scope", [""])[0].split()) - selected.scopes:
         raise GrantRejected("Native token request exceeded the approved scopes")
 
@@ -284,6 +297,7 @@ class GrantSelection:
     client_id: str
     redirect_uri: str
     scopes: frozenset[str]
+    google: GoogleWorkspaceClient | None = field(default=None, repr=False)
 
     def __post_init__(self):
         server_origin = _origin(self.server_url, allow_query=True)
@@ -298,9 +312,14 @@ class GrantSelection:
             raise GrantRejected("Resource metadata must belong to the selected resource origin")
         if _origin(self.authorization_metadata) != issuer_origin:
             raise GrantRejected("Authorization metadata must belong to the selected issuer origin")
-        _origin(self.client_id)
-        if not urlsplit(self.client_id).path.strip("/"):
-            raise GrantRejected("The public CIMD client ID must name a document")
+        if self.google is None:
+            _origin(self.client_id)
+            if not urlsplit(self.client_id).path.strip("/"):
+                raise GrantRejected("The public CIMD client ID must name a document")
+        elif (self.resource != self.server_url or self.issuer != GOOGLE_ISSUER
+                or self.client_id != self.google.client_id or self.redirect_uri != self.google.redirect_uri
+                or not self.scopes <= WORKSPACE_SCOPES.get(self.server_url, frozenset())):
+            raise GrantRejected("The registered Google client requires its exact Workspace resource and read scopes")
         if (not self.scopes or not isinstance(self.scopes, frozenset)
                 or any(not isinstance(scope, str) or not scope
                        or any(c in {'"', '\\'} or c.isspace() or ord(c) < 33 or ord(c) > 126
@@ -335,8 +354,13 @@ class VerifiedGrantPolicy:
         if url == selected.protected_metadata:
             metadata = validate_metadata(ProtectedResourceMetadata, document)
             issuers = document.get("authorization_servers")
+            # Google's Workspace PRM spells its root issuer with a slash.
+            # Its AS metadata and callback still use the literal issuer below.
+            accepted_issuers = {selected.issuer}
+            if selected.google is not None:
+                accepted_issuers.add(GOOGLE_ISSUER + "/")
             if (document.get("resource") != selected.resource
-                    or not issuers or issuers[0] != selected.issuer):
+                    or not issuers or issuers[0] not in accepted_issuers):
                 raise GrantRejected("Resource metadata changed the selected resource or issuer")
             methods = metadata.bearer_methods_supported
             if methods is not None and 'header' not in methods:
@@ -349,7 +373,7 @@ class VerifiedGrantPolicy:
         # RFC 9207 compares issuer identity strings, not URL-normalized values.
         if not self.resource_verified or document.get("issuer") != selected.issuer:
             raise GrantRejected("Authorization metadata changed the selected issuer")
-        if document.get("client_id_metadata_document_supported") is not True:
+        if selected.google is None and document.get("client_id_metadata_document_supported") is not True:
             raise GrantRejected("The selected issuer does not advertise CIMD; its own registered client is required")
         if ("S256" not in (metadata.code_challenge_methods_supported or [])
                 or "code" not in metadata.response_types_supported
@@ -357,11 +381,16 @@ class VerifiedGrantPolicy:
             raise GrantRejected("The selected issuer does not support this PKCE code flow")
         if document.get("authorization_response_iss_parameter_supported") is not True:
             raise GrantRejected("The selected issuer does not advertise authorization-response issuer validation")
-        if "none" not in (metadata.token_endpoint_auth_methods_supported or []):
-            raise GrantRejected("The selected issuer does not advertise public-client token authentication")
+        method = "none" if selected.google is None else GOOGLE_TOKEN_AUTH_METHOD
+        if method not in (metadata.token_endpoint_auth_methods_supported or []):
+            label = "public-client" if selected.google is None else "registered-client"
+            raise GrantRejected(f"The selected issuer does not advertise {label} token authentication")
         authorization, token = str(metadata.authorization_endpoint), str(metadata.token_endpoint)
-        if _origin(authorization) != _origin(selected.issuer) or _origin(token) != _origin(selected.issuer):
-            raise GrantRejected("OAuth endpoints left the selected issuer origin")
+        if selected.google is None:
+            if _origin(authorization) != _origin(selected.issuer) or _origin(token) != _origin(selected.issuer):
+                raise GrantRejected("OAuth endpoints left the selected issuer origin")
+        elif (authorization, token) != (GOOGLE_AUTHORIZATION_ENDPOINT, GOOGLE_TOKEN_ENDPOINT):
+            raise GrantRejected("Google OAuth endpoints changed their registered binding")
         if (self.authorization_endpoint not in {None, authorization}
                 or self.token_endpoint not in {None, token}):
             raise GrantRejected("Issuer endpoints changed during the authorization attempt")
@@ -379,12 +408,15 @@ class VerifiedGrantPolicy:
         parsed = urlsplit(url)
         if parsed.fragment or parsed.scheme + "://" + parsed.netloc + parsed.path != self.authorization_endpoint:
             raise GrantRejected("Authorization changed its verified endpoint")
-        query = _fields(parsed.query, limit=9)
+        query = _fields(parsed.query, limit=10)
         expected = {"client_id": [selected.client_id], "redirect_uri": [selected.redirect_uri],
-                    "resource": [selected.resource], "response_type": ["code"],
-                    "code_challenge_method": ["S256"]}
-        if "prompt" in query and "offline_access" in query.get("scope", [""])[0].split():
-            expected["prompt"] = ["consent"]
+                    "response_type": ["code"], "code_challenge_method": ["S256"]}
+        if selected.google is None:
+            expected["resource"] = [selected.resource]
+            if "prompt" in query and "offline_access" in query.get("scope", [""])[0].split():
+                expected["prompt"] = ["consent"]
+        else:
+            expected.update(access_type=["offline"], prompt=["consent"])
         if (set(query) != set(expected) | {"scope", "state", "code_challenge"}
                 or any(query.get(key) != value for key, value in expected.items())
                 or any(len(value) != 1 for value in query.values())
@@ -426,6 +458,7 @@ class BootstrapPolicy:
     def __init__(self, server_url: str, identity: ClientIdentity, scopes: frozenset[str],
                  *, on_exchange, on_rejection=None, response_max_bytes=DEFAULT_RESPONSE_MAX_BYTES):
         self.server_url, self.identity, self.scopes = server_url, identity, scopes
+        self.google = identity if isinstance(identity, GoogleWorkspaceClient) else None
         self.response_max_bytes = response_budget(response_max_bytes)
         self.approved_origins = {_origin(server_url, allow_query=True)}
         self.on_exchange, self.on_rejection = on_exchange, on_rejection
@@ -545,10 +578,12 @@ class BootstrapPolicy:
             if not metadata.authorization_servers or not issuers:
                 raise GrantRejected('Resource metadata does not identify an authorization server')
             issuer, resource = issuers[0], document.get('resource')
+            if self.google is not None and issuer == GOOGLE_ISSUER + '/':
+                issuer = GOOGLE_ISSUER
             _origin(issuer)
             urls = build_oauth_authorization_server_metadata_discovery_urls(issuer, self.server_url)
             selected = GrantSelection(self.server_url, resource, issuer, url, urls[0],
-                self.identity.client_id, self.identity.redirect_uri, self.scopes)
+                self.identity.client_id, self.identity.redirect_uri, self.scopes, self.google)
             if self._verified is not None and self._verified.selection != selected:
                 raise GrantRejected('Resource metadata changed during the authorization attempt')
             self._verified = VerifiedGrantPolicy(selected, response_max_bytes=self.response_max_bytes)
@@ -557,6 +592,8 @@ class BootstrapPolicy:
             self.authorization_metadata_urls = tuple(urls)
             return
         await self._verified.response(response)
+        if self.google is not None and self._verified.token_endpoint is not None:
+            self.approved_origins.add(_origin(self._verified.token_endpoint))
 
     def redirect(self, url):
         self.selection

@@ -143,10 +143,8 @@ Enable the feature's OAuth settings before opening **MCP connectors**:
 Enter the HTTPS MCP server URL and the requested scopes, then choose
 **Authorize connector**. Consent opens in the same tab. Return to Console and
 choose **Connect** after authorization completes. This profile uses a public
-Client ID Metadata Document, PKCE S256 and issuer-bound responses; it requires
-the provider to accept that client identity. Providers requiring a registered
-client or a different profile are refused. Three-vendor acceptance remains an
-explicit release gate, not a claim established by synthetic integration tests.
+Client ID Metadata Document, PKCE S256 and issuer-bound responses. Google
+Workspace uses the registered-client setup below.
 
 Kestrel starts discovery with the native `server/discover` request over
 Streamable HTTP. When discovery returns an OAuth challenge, the MCP SDK
@@ -187,6 +185,56 @@ pass through Core's permission, approval, policy and audit boundary.
 Apps, OAuth and operator input share one feature configuration generation. Omitted settings are
 preserved, all enabled domains are validated before replacement, and existing
 connections or pending authorizations must be retired before changing settings.
+
+### Google Workspace connectors
+
+Install a Core build that supports `registered_clients` in the MCP OAuth host
+policy. In the project's Google Auth Platform, create one web OAuth client
+marked **Use this client for an AI-powered agent**. Register the exact
+`https://<console-host>/oauth/mcp/callback` URI. Enable each selected Workspace
+API and its corresponding MCP service in that project.
+[Google Workspace setup](https://developers.google.com/workspace/guides/configure-mcp-servers/)
+
+Set `KESTREL_MCP_GOOGLE_CLIENT_SECRET_FILE` to a locally readable secret mount
+containing the client secret. Put the client ID and selected URLs in the existing
+`KESTREL_MCP_OAUTH_POLICY` JSON. This example enables the shared registration for
+all five services. The secret is supplied only to Google's token endpoint.
+
+```json
+{
+  "registered_clients": [{
+    "client_id": "<registered ID>.apps.googleusercontent.com",
+    "issuer": "https://accounts.google.com",
+    "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+    "server_urls": [
+      "https://gmailmcp.googleapis.com/mcp/v1",
+      "https://drivemcp.googleapis.com/mcp/v1",
+      "https://docsmcp.googleapis.com/mcp/v1",
+      "https://slidesmcp.googleapis.com/mcp/v1",
+      "https://sheetsmcp.googleapis.com/mcp/v1"
+    ],
+    "resource_parameter": false
+  }]
+}
+```
+
+Select a connector URL with a documented read scope in **MCP connectors** or in
+`oauth.connector_presets`. The scope prefix is `https://www.googleapis.com/auth/`.
+
+| Service | Scope for a first read | Tool |
+| --- | --- | --- |
+| Gmail | `gmail.labels.readonly` | `list_labels` |
+| Drive | `drive.metadata.readonly` | `search_files` |
+| Docs | `documents.readonly` | Read a document by ID |
+| Slides | `presentations.readonly` | Read a presentation by ID |
+| Sheets | `spreadsheets.readonly` | `get_spreadsheet` |
+
+Kestrel requests offline access during explicit consent and stores the refresh
+token with the existing encrypted agent grant for that connector. Keep the same
+agent data key, database, client registration, and Console origin across a
+restart. The original operator can select **Connect** to restore the grant and
+refresh an expired access token. Google can require consent again after a grant
+is revoked or expires.
 
 ## Calling tools
 
