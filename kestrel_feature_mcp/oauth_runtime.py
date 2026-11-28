@@ -86,13 +86,9 @@ class OAuthRuntime:
         return remote_name_for_url(server_url, self.feature._connection_owner_did(), principal_id=principal_id)
 
     @staticmethod
-    def _registration(server_url, identity):
-        return next((client for client in identity.get('registered_clients', ())
-                     if server_url in client['server_urls']), None)
-
-    @classmethod
-    def _google_client(cls, server_url, identity):
-        registration = cls._registration(server_url, identity)
+    def _google_registration(server_url, identity):
+        registration = next((client for client in identity.get('registered_clients', ())
+                             if server_url in client['server_urls']), None)
         if server_url not in WORKSPACE_SCOPES and registration is None:
             return None
         if (server_url not in WORKSPACE_SCOPES or registration is None
@@ -100,6 +96,13 @@ class OAuthRuntime:
                 or registration['authorization_endpoint'] != GOOGLE_AUTHORIZATION_ENDPOINT
                 or registration['resource_parameter'] is not False):
             raise GrantRejected('Configure the host registration for this official Google Workspace resource')
+        return registration
+
+    @classmethod
+    def _google_client(cls, server_url, identity):
+        registration = cls._google_registration(server_url, identity)
+        if registration is None:
+            return None
         try:
             return GoogleWorkspaceClient.from_registration(registration['client_id'],
                 identity['client_document']['redirect_uris'][0])
@@ -256,12 +259,12 @@ class OAuthRuntime:
     @classmethod
     def _identity_matches(cls, binding, identity):
         document = identity['client_document']
-        registration = cls._registration(binding.server_url, identity)
-        if registration is not None or binding.server_url in WORKSPACE_SCOPES:
-            return (registration is not None and binding.server_url in WORKSPACE_SCOPES
-                and registration['authorization_endpoint'] == GOOGLE_AUTHORIZATION_ENDPOINT
-                and registration['resource_parameter'] is False
-                and binding.issuer == registration['issuer'] == GOOGLE_ISSUER
+        try:
+            registration = cls._google_registration(binding.server_url, identity)
+        except GrantRejected:
+            return False
+        if registration is not None:
+            return (binding.issuer == registration['issuer']
                 and binding.client_id == registration['client_id'] and binding.resource == binding.server_url
                 and binding.scopes <= WORKSPACE_SCOPES[binding.server_url]
                 and [binding.redirect_uri] == document['redirect_uris'])

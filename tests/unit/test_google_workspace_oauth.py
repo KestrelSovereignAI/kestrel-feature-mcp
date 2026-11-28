@@ -10,12 +10,14 @@ from pathlib import Path
 import socket
 import sys
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpcore2
 import httpx2
 import pytest
 from kestrel_sdk.security.outbound import assert_safe_url, pinned_httpx2_async_transport
+from mcp import types
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.routing import Route
@@ -26,10 +28,12 @@ from kestrel_feature_mcp.google_workspace import (
 )
 from kestrel_feature_mcp import MCPAgent
 from kestrel_feature_mcp.oauth_acquisition import AuthorizationOperation
-from kestrel_feature_mcp.oauth_grants import OAuthGrantStore
-from kestrel_feature_mcp.oauth_policy import GrantRejected
+from kestrel_feature_mcp.oauth_grants import OAuthGrantBinding, OAuthGrantStore
+from kestrel_feature_mcp.oauth_policy import GrantRejected, TaskObservationBlocked
 from kestrel_feature_mcp.oauth_refresh import OAuthRefresher
 from kestrel_feature_mcp.oauth_runtime import OAuthRuntime
+from kestrel_feature_mcp.remote import remote_owner
+from kestrel_feature_mcp.tool_contract import capture_tool_contract
 from kestrel_sovereign.a2a.stores.unified.feature_enablement_store import FeatureEnablementStore
 from kestrel_sovereign.mcp_oauth import MCPOAuthHostPolicy
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
@@ -78,6 +82,27 @@ def test_workspace_requires_its_specific_host_registration(change):
         OAuthRuntime._google_client(resource, identity)
 
 
+@pytest.mark.parametrize("change", [None, "registration", "client_id", "redirect_uri", "scopes"])
+def test_saved_google_grant_matches_only_its_original_registration(change):
+    resource = "https://gmailmcp.googleapis.com/mcp/v1"
+    registration = {"server_urls": [resource], "issuer": GOOGLE_ISSUER, "resource_parameter": False,
+                    "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT, "client_id": CLIENT_ID}
+    redirect = CALLBACK
+    scopes = frozenset({"https://www.googleapis.com/auth/gmail.labels.readonly"})
+    if change == "client_id":
+        registration["client_id"] = "other-fixture.apps.googleusercontent.com"
+    elif change == "redirect_uri":
+        redirect = "https://new-console.example/oauth/mcp/callback"
+    elif change == "scopes":
+        scopes = frozenset({"https://www.googleapis.com/auth/gmail.modify"})
+    identity = {"registered_clients": [] if change == "registration" else [registration],
+                "client_document": {"redirect_uris": [redirect]}}
+    binding = OAuthGrantBinding(OWNER, PRINCIPAL, CONNECTION, resource, resource, GOOGLE_ISSUER,
+        CLIENT_ID, CALLBACK, scopes, "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1",
+        GOOGLE_ISSUER + "/.well-known/oauth-authorization-server")
+    assert OAuthRuntime._identity_matches(binding, identity) is (change is None)
+
+
 async def owned_console(owners, create_agent, path, key, url):
     database = SQLiteBackend(str(path))
     await database.connect()
@@ -101,6 +126,35 @@ async def owned_console(owners, create_agent, path, key, url):
         transport=httpx2.ASGITransport(app=app), base_url="https://console.example",
         headers={"X-API-Key": key}))
     return agent, feature, client
+
+
+async def check_task_refresh_without_secret(feature, name, recorded, monkeypatch):
+    host = feature._oauth_host
+    runtime = feature._oauth_runtime
+    policy = host._policy
+    store = OAuthGrantStore(host.database, OWNER, max_token_bytes=policy.max_token_bytes)
+    [principal] = await host.database.fetch_one("SELECT principal_id FROM mcp_oauth_credential_slots")
+    grant = await store.read_slot(principal, name)
+    expires_at = (await store.read_tokens(grant)).tokens.expires_at
+    await asyncio.sleep(max(0, expires_at - time.time()) + 0.02)
+    contract = capture_tool_contract(types.Tool(name="read", inputSchema={"type": "object"}),
+        connection_name=name, url=grant.binding.server_url, protocol="2026-07-28")
+    paced = asyncio.Event()
+
+    async def pace():
+        paced.set()
+
+    lease = SimpleNamespace(policy=policy, contract=contract.canonical_json, authorization=SimpleNamespace(
+        principal_digest=principal, connection_name=name, slot_id=grant.binding.slot_id, owner=remote_owner(name)),
+        authorization_id=grant.authorization_identity, remaining_seconds=lambda: 120, pace=pace)
+    exchanges = list(recorded)
+    with monkeypatch.context() as disabled:
+        disabled.delenv(GOOGLE_CLIENT_SECRET_FILE)
+        with pytest.raises(TaskObservationBlocked) as refused:
+            await runtime.task_grant_binding(lease, lambda: None, pace=True)
+    assert refused.value.reason == "credential_unavailable"
+    assert paced.is_set() and recorded == exchanges
+    assert await store.read_slot(principal, name) == grant
 
 
 def pin_owned_peers(peers, bundle, set_attribute, set_environment):
@@ -155,7 +209,7 @@ async def refresh_child(config):
     ("gmail", None), ("drive", None), ("docs", None), ("slides", None), ("sheets", None),
     ("gmail", "token_endpoint"), ("gmail", "issuer"), ("drive", "over_scope"),
     ("drive", "no_refresh"), ("drive", "invalid_client"),
-    ("gmail", "native_console"), ("drive", "native_console"),
+    ("gmail", "native_console"), ("drive", "native_console"), ("gmail", "challenge"),
 ])
 async def test_registered_google_code_and_refresh(product, mutation, owned_oauth_key, tmp_path, monkeypatch,
                                                   native_tool_effect_agent):
@@ -187,6 +241,11 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             }})
         assert envelope["method"] == "server/discover"
         recorded.append("discover")
+        if mutation == "challenge":
+            metadata_url = urlsplit(url)._replace(path="/.well-known/oauth-protected-resource/mcp/v1").geturl()
+            return JSONResponse({}, status_code=401, headers={
+                "WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}"',
+            })
         return JSONResponse({"jsonrpc": "2.0", "id": envelope["id"], "result": {
             "resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {},
         }})
@@ -274,7 +333,7 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             monkeypatch.setenv("KESTREL_HOME", str(tmp_path))
             monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
             async with AsyncExitStack() as console:
-                _agent, _feature, client = await owned_console(console, native_tool_effect_agent,
+                _agent, feature, client = await owned_console(console, native_tool_effect_agent,
                                                                database_path, key, url)
                 root = "/api/mcp/oauth"
                 wrong_scope = await client.post(root + "/authorizations", json={
@@ -295,6 +354,8 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
                                              json=payload)
                 assert response.status_code == 200 and response.json()["state"] == "authorized"
                 connection = response.json()["connection_id"]
+                if product == "gmail":
+                    await check_task_refresh_without_secret(feature, connection, recorded, monkeypatch)
             async with AsyncExitStack() as restarted:
                 _agent, feature, client = await owned_console(restarted, native_tool_effect_agent,
                                                               database_path, key, url)

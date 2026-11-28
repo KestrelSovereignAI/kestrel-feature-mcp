@@ -241,6 +241,9 @@ restart. The original operator can select **Connect** to restore the grant and
 refresh an expired access token. Google can require consent again after a grant
 is revoked or expires.
 
+Verify live consent, read-only tool calls and refresh after restart before
+marking Google Workspace acceptance complete in the epic.
+
 ## Calling tools
 
 Discovered server tools are mounted in the host's dynamic registry. Invoke the
