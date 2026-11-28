@@ -195,6 +195,11 @@ marked **Use this client for an AI-powered agent**. Register the exact
 API and its corresponding MCP service in that project.
 [Google Workspace setup](https://developers.google.com/workspace/guides/configure-mcp-servers/)
 
+For a loopback-bound Console, use the exact `http://localhost:<port>` for
+`KESTREL_MCP_OAUTH_CONSOLE_ORIGIN` and set `"loopback_registered_only": true`
+in the host policy. Register the matching localhost callback with Google.
+[Google redirect rules](https://developers.google.com/identity/protocols/oauth2/web-server#uri-validation)
+
 Set `KESTREL_MCP_GOOGLE_CLIENT_SECRET_FILE` to a locally readable secret mount
 containing the client secret. Put the client ID and selected URLs in the existing
 `KESTREL_MCP_OAUTH_POLICY` JSON. This example enables the shared registration for

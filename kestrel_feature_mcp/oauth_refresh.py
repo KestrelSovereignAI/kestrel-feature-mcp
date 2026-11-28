@@ -88,12 +88,16 @@ class OAuthRefresher:
                 raise
 
         async def rejected(code, definite):
-            if self._remaining_seconds is None:
+            if self._remaining_seconds is None and self._google is None:
                 check()
                 await self.store.reject_refresh(self._claim)
             elif definite:
                 disposition = self.store.reject_refresh if code == 'invalid_grant' else self.store.abandon_refresh
-                await self._join_custody(partial(disposition, self._claim))
+                if self._remaining_seconds is None:
+                    check()
+                    await disposition(self._claim)
+                else:
+                    await self._join_custody(partial(disposition, self._claim))
             check()
 
         policy = RefreshPolicy(selected, on_exchange=begin_exchange, on_rejection=rejected,

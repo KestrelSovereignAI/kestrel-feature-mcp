@@ -152,8 +152,6 @@ class OAuthRuntime:
                 or self._name(binding.server_url, locator.principal_digest) != connection
                 or remote_owner(connection) != locator.owner or not self._identity_matches(binding, identity)):
             raise TaskObservationBlocked('authorization_changed', 'The original MCP Task OAuth resource identity changed')
-        google = self._google_client(original_url, identity)
-
         original = await read_original_tokens(snapshot)
         needs_refresh = original.is_expired(time.time())
         if needs_refresh and lease.remaining_seconds() <= 3 * policy.network_seconds + self.settings.close_seconds:
@@ -161,6 +159,11 @@ class OAuthRuntime:
         if pace:
             await lease.pace()
         if needs_refresh:
+            try:
+                google = self._google_client(original_url, identity)
+            except GrantRejected as error:
+                raise TaskObservationBlocked('credential_unavailable',
+                    'The original MCP Task OAuth client is unavailable') from error
             refresh = OAuthRefresher(store, identity, close_seconds=self.settings.close_seconds,
                 remaining_seconds=lease.remaining_seconds, google=google)
             try:

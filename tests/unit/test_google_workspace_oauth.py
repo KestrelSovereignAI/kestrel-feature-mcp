@@ -24,12 +24,18 @@ from kestrel_feature_mcp.google_workspace import (
     GOOGLE_AUTHORIZATION_ENDPOINT, GOOGLE_CLIENT_SECRET_FILE, GOOGLE_ISSUER, GOOGLE_TOKEN_ENDPOINT,
     WORKSPACE_SCOPES, GoogleWorkspaceClient,
 )
+from kestrel_feature_mcp import MCPAgent
 from kestrel_feature_mcp.oauth_acquisition import AuthorizationOperation
 from kestrel_feature_mcp.oauth_grants import OAuthGrantStore
 from kestrel_feature_mcp.oauth_policy import GrantRejected
 from kestrel_feature_mcp.oauth_refresh import OAuthRefresher
+from kestrel_feature_mcp.oauth_runtime import OAuthRuntime
+from kestrel_sovereign.a2a.stores.unified.feature_enablement_store import FeatureEnablementStore
+from kestrel_sovereign.mcp_oauth import MCPOAuthHostPolicy
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
+from kestrel_sovereign.testing.fixtures import native_tool_effect_agent
 from tests.http_peers import serve_http
+from tests.unit.test_mcp_apps_host import apps_application
 
 
 CLIENT_ID = "owned-fixture.apps.googleusercontent.com"
@@ -39,6 +45,62 @@ OWNER = "did:test:workspace"
 PRINCIPAL = "workspace-operator"
 CONNECTION = "owned-workspace-resource"
 BUDGET = {"network_seconds": 4, "response_max_bytes": 65536}
+
+
+@pytest.mark.parametrize(("client_id", "file", "expected"), [
+    ("not-a-google-id", None, "registered Google OAuth client ID"),
+    (CLIENT_ID, None, GOOGLE_CLIENT_SECRET_FILE),
+    (CLIENT_ID, "missing", "could not be read"),
+    (CLIENT_ID, "too long or invalid\n", "secret file is invalid"),
+])
+def test_registered_google_credential_configuration(client_id, file, expected, tmp_path, monkeypatch):
+    monkeypatch.delenv(GOOGLE_CLIENT_SECRET_FILE, raising=False)
+    if file is not None:
+        path = tmp_path / "secret"
+        monkeypatch.setenv(GOOGLE_CLIENT_SECRET_FILE, str(path))
+        if file != "missing":
+            path.write_text(file)
+    with pytest.raises(ValueError, match=expected):
+        GoogleWorkspaceClient.from_registration(client_id, CALLBACK)
+
+
+@pytest.mark.parametrize("change", [
+    None, {"issuer": "https://different.example"}, {"resource_parameter": True},
+    {"authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT + "/other"},
+])
+def test_workspace_requires_its_specific_host_registration(change):
+    resource = "https://gmailmcp.googleapis.com/mcp/v1"
+    original = {"server_urls": [resource], "issuer": GOOGLE_ISSUER, "resource_parameter": False,
+                "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT, "client_id": CLIENT_ID}
+    identity = {"registered_clients": [] if change is None else [original | change],
+                "client_document": {"redirect_uris": [CALLBACK]}}
+    with pytest.raises(GrantRejected, match="Configure the host registration"):
+        OAuthRuntime._google_client(resource, identity)
+
+
+async def owned_console(owners, create_agent, path, key, url):
+    database = SQLiteBackend(str(path))
+    await database.connect()
+    agent = await create_agent(did=OWNER, connected_backend=database)
+    store = FeatureEnablementStore(database, owns_backend=False)
+    await store.initialize()
+    agent._feature_enablement_store = store
+    owners.push_async_callback(store.close)
+    feature = MCPAgent(agent)
+    await agent._register_feature(feature)
+    owners.push_async_callback(agent._unregister_feature_runtime, feature, unload=True)
+    await feature.set_config({"oauth": {"enabled": True}})
+    app = apps_application(agent)
+    app.state.mcp_oauth_policy = MCPOAuthHostPolicy(console_origin="https://console.example",
+        registered_clients=[{
+            "client_id": CLIENT_ID, "issuer": GOOGLE_ISSUER,
+            "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT,
+            "server_urls": [url], "resource_parameter": False,
+        }])
+    client = await owners.enter_async_context(httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="https://console.example",
+        headers={"X-API-Key": key}))
+    return agent, feature, client
 
 
 def pin_owned_peers(peers, bundle, set_attribute, set_environment):
@@ -72,6 +134,14 @@ async def refresh_child(config):
         google = GoogleWorkspaceClient.from_registration(CLIENT_ID, CALLBACK)
         refresher = OAuthRefresher(store, BUDGET, close_seconds=4, google=google)
         owners.push_async_callback(refresher.retire)
+        if config["invalid_client"]:
+            with pytest.raises(GrantRejected, match="token request failed"):
+                await refresher.run(original, lambda: None)
+            restored = await store.read_slot(PRINCIPAL, CONNECTION)
+            assert restored.state == "active"
+            assert restored.authorization_identity == original.authorization_identity
+            assert (await store.read_tokens(restored)).tokens == opened.tokens
+            return
         fresh = await refresher.run(original, lambda: None)
         payload = await store.read_tokens(fresh)
         assert payload.tokens.access_token == "owned-fresh-access"
@@ -84,9 +154,13 @@ async def refresh_child(config):
 @pytest.mark.parametrize(("product", "mutation"), [
     ("gmail", None), ("drive", None), ("docs", None), ("slides", None), ("sheets", None),
     ("gmail", "token_endpoint"), ("gmail", "issuer"), ("drive", "over_scope"),
-    ("drive", "no_refresh"),
+    ("drive", "no_refresh"), ("drive", "invalid_client"),
+    ("gmail", "native_console"), ("drive", "native_console"),
 ])
-async def test_registered_google_code_and_refresh(product, mutation, owned_oauth_key, tmp_path, monkeypatch):
+async def test_registered_google_code_and_refresh(product, mutation, owned_oauth_key, tmp_path, monkeypatch,
+                                                  native_tool_effect_agent):
+    if mutation == "native_console" and "registered_clients" not in MCPOAuthHostPolicy.model_fields:
+        pytest.skip("This Console integration requires Core's registered-client contract")
     url = f"https://{product}mcp.googleapis.com/mcp/v1"
     scope = sorted(WORKSPACE_SCOPES[url])[0]
     path = tmp_path / "credential"
@@ -99,8 +173,18 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
     codes = {}
 
     async def discover(request):
-        assert not request.headers.get("authorization")
         envelope = await request.json()
+        bearer = request.headers.get("authorization")
+        if bearer is not None:
+            assert mutation == "native_console"
+            assert bearer == "Bearer owned-fresh-access"
+        if envelope["method"] == "tools/list":
+            assert bearer is not None
+            recorded.append("tools/list")
+            return JSONResponse({"jsonrpc": "2.0", "id": envelope["id"], "result": {
+                "tools": [{"name": "read", "inputSchema": {"type": "object"}}],
+                "resultType": "complete", "cacheScope": "private", "ttlMs": 0,
+            }})
         assert envelope["method"] == "server/discover"
         recorded.append("discover")
         return JSONResponse({"jsonrpc": "2.0", "id": envelope["id"], "result": {
@@ -157,6 +241,8 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
                 result["scope"] += " https://www.googleapis.com/auth/drive"
         else:
             assert kind == "refresh_token" and fields["refresh_token"] == ["owned-offline-grant"]
+            if mutation == "invalid_client":
+                return JSONResponse({"error": "invalid_client"}, status_code=401)
             result = {"access_token": "owned-fresh-access", "expires_in": 3600, "token_type": "Bearer"}
         return JSONResponse(result)
 
@@ -182,6 +268,46 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
         bundle.write_bytes(b"".join(certificates))
         pin_owned_peers(peers, bundle, monkeypatch.setattr, monkeypatch.setenv)
         database_path = tmp_path / "grants.db"
+        if mutation == "native_console":
+            key = "owned-workspace-console-api-key"
+            monkeypatch.setenv("KESTREL_API_KEY", key)
+            monkeypatch.setenv("KESTREL_HOME", str(tmp_path))
+            monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+            async with AsyncExitStack() as console:
+                _agent, _feature, client = await owned_console(console, native_tool_effect_agent,
+                                                               database_path, key, url)
+                root = "/api/mcp/oauth"
+                wrong_scope = await client.post(root + "/authorizations", json={
+                    "server_url": url, "scopes": ["https://www.googleapis.com/auth/drive"]})
+                assert wrong_scope.status_code == 400 and not recorded
+                response = await client.post(root + "/authorizations",
+                                             json={"server_url": url, "scopes": [scope]})
+                assert response.status_code == 200
+                started = response.json()
+                assert started["resource"] == url
+                pinned = await assert_safe_url(started["authorization_url"], allowed_schemes=("https",))
+                async with httpx2.AsyncClient(transport=pinned_httpx2_async_transport(pinned),
+                                             follow_redirects=False, trust_env=False) as browser:
+                    returned = await browser.get(started["authorization_url"])
+                payload = {key: values[0] for key, values in
+                           parse_qs(urlsplit(returned.headers["location"]).query).items()}
+                response = await client.post(root + "/authorizations/" + started["operation_id"] + "/callback",
+                                             json=payload)
+                assert response.status_code == 200 and response.json()["state"] == "authorized"
+                connection = response.json()["connection_id"]
+            async with AsyncExitStack() as restarted:
+                _agent, feature, client = await owned_console(restarted, native_tool_effect_agent,
+                                                              database_path, key, url)
+                saved = await client.get(root + "/connections")
+                assert saved.json()["connections"][0]["state"] == "authorized"
+                response = await client.post(root + "/connections/" + connection + "/connect",
+                                             json={"refresh": True})
+                assert response.status_code == 200, (response.json(), tuple(recorded))
+                assert response.json()["state"] == "connected"
+                assert feature._remote_connections[connection].connection.is_connected
+                assert recorded.count("authorization_code") == recorded.count("refresh_token") == 1
+                assert recorded.count("tools/list") == 1
+            return
         database = SQLiteBackend(str(database_path))
         await database.connect()
         owners.push_async_callback(database.close)
@@ -205,7 +331,7 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             response = await browser.get(start["authorization_url"])
         returned = {key: values[0] for key, values in
                     parse_qs(urlsplit(response.headers["location"]).query).items()}
-        if mutation is not None:
+        if mutation in {"over_scope", "no_refresh"}:
             with pytest.raises(GrantRejected):
                 await attempt.complete(returned, lambda: None)
             assert (await store.read_slot(PRINCIPAL, CONNECTION)).state == "exchanging"
@@ -225,6 +351,7 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             try:
                 _, stderr = await asyncio.wait_for(child.communicate(json.dumps({
                     "peers": peers, "certificate": str(bundle), "database": str(database_path),
+                    "invalid_client": mutation == "invalid_client",
                 }).encode()), 15)
             finally:
                 if child.returncode is None:
