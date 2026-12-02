@@ -188,13 +188,17 @@ async def refresh_child(config):
         google = GoogleWorkspaceClient.from_registration(CLIENT_ID, CALLBACK)
         refresher = OAuthRefresher(store, BUDGET, close_seconds=4, google=google)
         owners.push_async_callback(refresher.retire)
-        if config["invalid_client"]:
+        expected_state = config["refresh_error_state"]
+        if expected_state is not None:
             with pytest.raises(GrantRejected, match="token request failed"):
                 await refresher.run(original, lambda: None)
             restored = await store.read_slot(PRINCIPAL, CONNECTION)
-            assert restored.state == "active"
-            assert restored.authorization_identity == original.authorization_identity
-            assert (await store.read_tokens(restored)).tokens == opened.tokens
+            assert restored.state == expected_state
+            if expected_state == "active":
+                assert restored.authorization_identity == original.authorization_identity
+                assert (await store.read_tokens(restored)).tokens == opened.tokens
+            if expected_state == "revoked":
+                assert restored.reason == "refresh_rejected"
             return
         fresh = await refresher.run(original, lambda: None)
         payload = await store.read_tokens(fresh)
@@ -209,6 +213,7 @@ async def refresh_child(config):
     ("gmail", None), ("drive", None), ("docs", None), ("slides", None), ("sheets", None),
     ("gmail", "token_endpoint"), ("gmail", "issuer"), ("drive", "over_scope"),
     ("drive", "no_refresh"), ("drive", "invalid_client"),
+    ("drive", "invalid_grant"), ("drive", "ambiguous_refresh"),
     ("gmail", "native_console"), ("drive", "native_console"), ("gmail", "challenge"),
 ])
 async def test_registered_google_code_and_refresh(product, mutation, owned_oauth_key, tmp_path, monkeypatch,
@@ -225,6 +230,11 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
     chosen = GoogleWorkspaceClient.from_registration(CLIENT_ID, CALLBACK)
     recorded = []
     codes = {}
+    refresh_error = {
+        "invalid_client": (401, "invalid_client", "active"),
+        "invalid_grant": (400, "invalid_grant", "revoked"),
+        "ambiguous_refresh": (401, "invalid_request", "refreshing"),
+    }.get(mutation)
 
     async def discover(request):
         envelope = await request.json()
@@ -300,8 +310,9 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
                 result["scope"] += " https://www.googleapis.com/auth/drive"
         else:
             assert kind == "refresh_token" and fields["refresh_token"] == ["owned-offline-grant"]
-            if mutation == "invalid_client":
-                return JSONResponse({"error": "invalid_client"}, status_code=401)
+            if refresh_error is not None:
+                status, error, _ = refresh_error
+                return JSONResponse({"error": error}, status_code=status)
             result = {"access_token": "owned-fresh-access", "expires_in": 3600, "token_type": "Bearer"}
         return JSONResponse(result)
 
@@ -412,7 +423,7 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             try:
                 _, stderr = await asyncio.wait_for(child.communicate(json.dumps({
                     "peers": peers, "certificate": str(bundle), "database": str(database_path),
-                    "invalid_client": mutation == "invalid_client",
+                    "refresh_error_state": refresh_error[2] if refresh_error is not None else None,
                 }).encode()), 15)
             finally:
                 if child.returncode is None:

@@ -144,7 +144,8 @@ Enter the HTTPS MCP server URL and the requested scopes, then choose
 **Authorize connector**. Consent opens in the same tab. Return to Console and
 choose **Connect** after authorization completes. This profile uses a public
 Client ID Metadata Document, PKCE S256 and issuer-bound responses. Google
-Workspace uses the registered-client setup below.
+Workspace uses the registered-client setup below. The registered-client
+profile supports the five Google Workspace endpoints listed there.
 
 Kestrel starts discovery with the native `server/discover` request over
 Streamable HTTP. When discovery returns an OAuth challenge, the MCP SDK
@@ -698,8 +699,8 @@ Version 0.8.0 introduced the native components described below; 0.9.0 added
 completed post-tool policy, 0.10.0 added private initial result associations,
 and 0.10.1 added ownership through physical HTTP delivery.
 Version 0.22 uses Core 0.66.9 or newer and SDK 0.55.0 or newer for native
-Apps, OAuth and durable tool outcome contracts. `uv sync --locked --extra test`
-installs the same host profile and runtime dependencies from the public package index.
+Apps, OAuth and durable tool outcome contracts. The Google Workspace profile
+in 0.25 requires Core 0.66.14 or newer.
 Initial publication and result associations are detailed below.
 An unsupported host is refused before connecting or saving enablement.
 The host must declare `supports_durable_tool_effects` as exactly `True`.
