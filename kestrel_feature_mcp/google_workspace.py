@@ -17,7 +17,7 @@ GOOGLE_TOKEN_AUTH_METHOD = "client_secret_post"
 _WORKSPACE_SCOPES = {
     "gmail": ("gmail.readonly", "gmail.labels.readonly", "gmail.metadata"),
     "drive": ("drive.readonly", "drive.metadata.readonly"),
-    "docs": ("documents.readonly",),
+    "docs": ("documents.readonly", "drive.readonly"),
     "slides": ("presentations.readonly",),
     "sheets": ("spreadsheets.readonly",),
 }

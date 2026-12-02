@@ -238,7 +238,7 @@ Select a connector URL with a documented read scope in **MCP connectors** or in
 | --- | --- | --- |
 | Gmail | `gmail.labels.readonly` | `list_labels` |
 | Drive | `drive.readonly` | `search_files` |
-| Docs | `documents.readonly` | Read a document by ID |
+| Docs | `drive.readonly` | `read_doc` |
 | Slides | `presentations.readonly` | Read a presentation by ID |
 | Sheets | `spreadsheets.readonly` | `get_spreadsheet` |
 
@@ -253,6 +253,13 @@ Drive's metadata-only grant succeeded for `get_file_metadata` in the live test.
 Google rejected `search_files` under that grant. The broader read-only scope
 allows search and reading file contents.
 [Google Drive scope reference](https://developers.google.com/workspace/drive/api/guides/api-specific-auth#drive-api-scopes)
+
+Google Docs documents `drive.readonly` for `read_doc`. In the live test a
+grant limited to `documents.readonly` refreshed successfully, then Google
+reported that the owned test document was unavailable. Choose `drive.readonly`
+on the Docs connector for the first read. This consent grants Drive-wide read
+access and is issued separately for the Docs endpoint.
+[Google Docs read tool reference](https://developers.google.com/workspace/docs/api/reference/mcp/tools_list/read_doc)
 
 Verify live consent, read-only tool calls and refresh after restart before
 marking Google Workspace acceptance complete in the epic.

@@ -214,14 +214,16 @@ async def refresh_child(config):
     ("gmail", "token_endpoint"), ("gmail", "issuer"), ("drive", "over_scope"),
     ("drive", "no_refresh"), ("drive", "invalid_client"),
     ("drive", "invalid_grant"), ("drive", "ambiguous_refresh"),
-    ("gmail", "native_console"), ("drive", "native_console"), ("gmail", "challenge"),
+    ("gmail", "native_console"), ("drive", "native_console"), ("docs", "native_console"),
+    ("gmail", "challenge"),
 ])
 async def test_registered_google_code_and_refresh(product, mutation, owned_oauth_key, tmp_path, monkeypatch,
                                                   native_tool_effect_agent):
     if mutation == "native_console" and "registered_clients" not in MCPOAuthHostPolicy.model_fields:
         pytest.skip("This Console integration requires Core's registered-client contract")
     url = f"https://{product}mcp.googleapis.com/mcp/v1"
-    scope = sorted(WORKSPACE_SCOPES[url])[0]
+    scope = ("https://www.googleapis.com/auth/drive.readonly"
+             if product == "docs" and mutation == "native_console" else sorted(WORKSPACE_SCOPES[url])[0])
     path = tmp_path / "credential"
     path.write_text(SECRET + "\n")
     path.chmod(0o600)
