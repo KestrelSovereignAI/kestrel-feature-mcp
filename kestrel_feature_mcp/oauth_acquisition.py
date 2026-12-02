@@ -9,7 +9,6 @@ import time
 from mcp.client.auth.utils import create_client_info_from_metadata_url, create_oauth_metadata_request
 
 from .oauth_grants import OAuthGrantBinding, OAuthGrantTokens
-from .google_workspace import GOOGLE_TOKEN_AUTH_METHOD
 from .oauth_policy import (
     DISCOVERY_PROBE_BODY, DISCOVERY_PROBE_HEADERS, GrantRejected, ResourceGrantRejected, positive_seconds,
 )
@@ -178,10 +177,8 @@ class AuthorizationOperation:
         from pydantic import ValidationError
 
         google = self.policy.google
-        client_auth = {'token_endpoint_auth_method': 'none'} if google is None else {
-            'token_endpoint_auth_method': GOOGLE_TOKEN_AUTH_METHOD,
-            'client_secret': google.secret.get_secret_value(),
-        }
+        client_auth = ({'token_endpoint_auth_method': 'none'} if google is None
+                       else google.token_auth_parameters())
         async with AsyncOAuth2Client(client_id=self.identity.client_id,
                 redirect_uri=self.identity.redirect_uri, **client_auth,
                 code_challenge_method='S256', **http_options,

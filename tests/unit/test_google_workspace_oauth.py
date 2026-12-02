@@ -56,6 +56,9 @@ BUDGET = {"network_seconds": 4, "response_max_bytes": 65536}
     (CLIENT_ID, None, GOOGLE_CLIENT_SECRET_FILE),
     (CLIENT_ID, "missing", "could not be read"),
     (CLIENT_ID, "too long or invalid\n", "secret file is invalid"),
+    (CLIENT_ID, "a" * 513, "secret file is invalid"),
+    (CLIENT_ID, "a" * 512 + "\nextra", "secret file is invalid"),
+    (CLIENT_ID, "not-ascii-ß", "could not be read"),
 ])
 def test_registered_google_credential_configuration(client_id, file, expected, tmp_path, monkeypatch):
     monkeypatch.delenv(GOOGLE_CLIENT_SECRET_FILE, raising=False)
@@ -66,6 +69,13 @@ def test_registered_google_credential_configuration(client_id, file, expected, t
             path.write_text(file)
     with pytest.raises(ValueError, match=expected):
         GoogleWorkspaceClient.from_registration(client_id, CALLBACK)
+
+
+def test_registered_google_client_accepts_a_complete_maximum_size_secret(tmp_path, monkeypatch):
+    path = tmp_path / "secret"
+    path.write_text("a" * 512 + "\n")
+    monkeypatch.setenv(GOOGLE_CLIENT_SECRET_FILE, str(path))
+    assert len(GoogleWorkspaceClient.from_registration(CLIENT_ID, CALLBACK).secret.get_secret_value()) == 512
 
 
 @pytest.mark.parametrize("change", [
@@ -100,7 +110,21 @@ def test_saved_google_grant_matches_only_its_original_registration(change):
     binding = OAuthGrantBinding(OWNER, PRINCIPAL, CONNECTION, resource, resource, GOOGLE_ISSUER,
         CLIENT_ID, CALLBACK, scopes, "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1",
         GOOGLE_ISSUER + "/.well-known/oauth-authorization-server")
-    assert OAuthRuntime._identity_matches(binding, identity) is (change is None)
+    if change == "registration":
+        with pytest.raises(GrantRejected, match="Configure the host registration"):
+            OAuthRuntime._identity_matches(binding, identity)
+    else:
+        assert OAuthRuntime._identity_matches(binding, identity) is (change is None)
+
+
+def test_one_google_secret_cannot_authenticate_two_registered_clients():
+    gmail = "https://gmailmcp.googleapis.com/mcp/v1"
+    drive = "https://drivemcp.googleapis.com/mcp/v1"
+    first = {"server_urls": [gmail], "issuer": GOOGLE_ISSUER, "resource_parameter": False,
+             "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT, "client_id": CLIENT_ID}
+    second = first | {"server_urls": [drive], "client_id": "different.apps.googleusercontent.com"}
+    with pytest.raises(GrantRejected, match="share one registered client"):
+        OAuthRuntime._google_registration(gmail, {"registered_clients": [first, second]})
 
 
 async def owned_console(owners, create_agent, path, key, url):
@@ -211,10 +235,12 @@ async def refresh_child(config):
 
 @pytest.mark.parametrize(("product", "mutation"), [
     ("gmail", None), ("drive", None), ("docs", None), ("slides", None), ("sheets", None),
-    ("gmail", "token_endpoint"), ("gmail", "issuer"), ("drive", "over_scope"),
+    ("gmail", "token_endpoint"), ("gmail", "issuer"), ("gmail", "no_refresh_grant"),
+    ("drive", "over_scope"),
     ("drive", "no_refresh"), ("drive", "invalid_client"),
     ("drive", "invalid_grant"), ("drive", "ambiguous_refresh"),
     ("gmail", "native_console"), ("drive", "native_console"), ("docs", "native_console"),
+    ("slides", "native_console"), ("sheets", "native_console"),
     ("gmail", "challenge"),
 ])
 async def test_registered_google_code_and_refresh(product, mutation, owned_oauth_key, tmp_path, monkeypatch,
@@ -275,6 +301,8 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT,
             "token_endpoint": GOOGLE_TOKEN_ENDPOINT + ("/elsewhere" if mutation == "token_endpoint" else ""),
             "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code"] if mutation == "no_refresh_grant"
+                else ["authorization_code", "refresh_token"],
             "token_endpoint_auth_methods_supported": ["client_secret_post"],
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": True,
@@ -391,7 +419,7 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             connection_id=CONNECTION, server_url=url, scopes=frozenset({scope}), identity=chosen,
             budgets=BUDGET, check=lambda: None, expected=None, acknowledge_unknown=False, close_seconds=4)
         owners.push_async_callback(attempt.retire)
-        if mutation in {"issuer", "token_endpoint"}:
+        if mutation in {"issuer", "token_endpoint", "no_refresh_grant"}:
             with pytest.raises(GrantRejected):
                 await attempt.start()
             assert recorded == ["discover", "prm", "issuer"]

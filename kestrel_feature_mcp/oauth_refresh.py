@@ -13,7 +13,7 @@ from mcp.shared.auth import OAuthToken
 from pydantic import ValidationError
 
 from ._lifecycle import join_maintenance, run_cleanup_steps
-from .google_workspace import GOOGLE_TOKEN_AUTH_METHOD, GOOGLE_TOKEN_ENDPOINT
+from .google_workspace import GOOGLE_TOKEN_ENDPOINT
 from .http_limits import IDENTITY_ACCEPT_ENCODING
 from .oauth_grants import OAuthGrantRejected, OAuthGrantTokens
 from .oauth_http import BudgetedTransport, OriginPinnedTransport, stateless_oauth_cookies
@@ -107,8 +107,7 @@ class OAuthRefresher:
         resource = {'resource': binding.resource}
         if self._google is not None:
             origins.add(_origin(GOOGLE_TOKEN_ENDPOINT))
-            client_auth = {'token_endpoint_auth_method': GOOGLE_TOKEN_AUTH_METHOD,
-                           'client_secret': self._google.secret.get_secret_value()}
+            client_auth = self._google.token_auth_parameters()
             resource = {}
         self._transport = BudgetedTransport(OriginPinnedTransport(lambda: origins),
             self.budgets['response_max_bytes'], self.budgets['network_seconds'])

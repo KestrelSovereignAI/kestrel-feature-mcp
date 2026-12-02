@@ -87,7 +87,8 @@ class OAuthRuntime:
 
     @staticmethod
     def _google_registration(server_url, identity):
-        registration = next((client for client in identity.get('registered_clients', ())
+        clients = identity.get('registered_clients', ())
+        registration = next((client for client in clients
                              if server_url in client['server_urls']), None)
         if server_url not in WORKSPACE_SCOPES and registration is None:
             return None
@@ -96,6 +97,10 @@ class OAuthRuntime:
                 or registration['authorization_endpoint'] != GOOGLE_AUTHORIZATION_ENDPOINT
                 or registration['resource_parameter'] is not False):
             raise GrantRejected('Configure the host registration for this official Google Workspace resource')
+        google_client_ids = {client['client_id'] for client in clients
+            if not WORKSPACE_SCOPES.keys().isdisjoint(client['server_urls'])}
+        if len(google_client_ids) != 1:
+            raise GrantRejected('Google Workspace resources must share one registered client and secret')
         return registration
 
     @classmethod
@@ -151,9 +156,14 @@ class OAuthRuntime:
         snapshot = await require_current_grant()
         binding = snapshot.binding
         identity = policy.model_dump(mode='json') | {'client_document': policy.client_document()}
+        try:
+            original_identity = self._identity_matches(binding, identity)
+        except GrantRejected as error:
+            raise TaskObservationBlocked('credential_unavailable',
+                'The original MCP Task OAuth client registration is unavailable') from error
         if (binding.server_url != original_url or connection != locator.connection_name
                 or self._name(binding.server_url, locator.principal_digest) != connection
-                or remote_owner(connection) != locator.owner or not self._identity_matches(binding, identity)):
+                or remote_owner(connection) != locator.owner or not original_identity):
             raise TaskObservationBlocked('authorization_changed', 'The original MCP Task OAuth resource identity changed')
         original = await read_original_tokens(snapshot)
         needs_refresh = original.is_expired(time.time())
@@ -259,10 +269,7 @@ class OAuthRuntime:
     @classmethod
     def _identity_matches(cls, binding, identity):
         document = identity['client_document']
-        try:
-            registration = cls._google_registration(binding.server_url, identity)
-        except GrantRejected:
-            return False
+        registration = cls._google_registration(binding.server_url, identity)
         if registration is not None:
             return (binding.issuer == registration['issuer']
                 and binding.client_id == registration['client_id'] and binding.resource == binding.server_url
@@ -290,10 +297,15 @@ class OAuthRuntime:
         if (snapshot.state == 'active'
                 and self._resource_rejections.get(binding.connection_id) == snapshot.revision):
             state = 'resource_rejected'
+        try:
+            if not self._identity_matches(binding, identity):
+                state, connected = 'reauthorization_required', False
+        except GrantRejected:
+            # Keep the saved grant visible if host configuration needs repair.
+            # No mounted credential can be described as available in this state.
+            connected = False
         if connected:
             state = 'connected'
-        if not self._identity_matches(binding, identity):
-            state, connected = 'reauthorization_required', False
         return {'connection_id': binding.connection_id, 'server_url': binding.server_url,
             'issuer': binding.issuer, 'resource': binding.resource, 'scopes': sorted(binding.scopes),
             'state': state, 'connected': bool(connected)}
@@ -334,11 +346,11 @@ class OAuthRuntime:
         identity, store = self._identity_store(context)
         # Resolve this principal's slot before touching any process-local owner.
         snapshot = await self._snapshot(store, context, name, check)
+        if snapshot.state != 'active':
+            raise GrantRejected('This OAuth grant requires new authorization or explicit local disconnect')
         if not self._identity_matches(snapshot.binding, identity):
             raise GrantRejected('The OAuth client identity changed; new authorization is required')
         google = self._google_client(snapshot.binding.server_url, identity)
-        if snapshot.state != 'active':
-            raise GrantRejected('This OAuth grant requires new authorization or explicit local disconnect')
         if self.settings.close_seconds >= identity['lease_seconds']:
             raise GrantRejected('OAuth close budget must be shorter than its host lease')
         async with connection_lifecycle(self._connections, name):

@@ -145,7 +145,9 @@ Enter the HTTPS MCP server URL and the requested scopes, then choose
 choose **Connect** after authorization completes. This profile uses a public
 Client ID Metadata Document, PKCE S256 and issuer-bound responses. Google
 Workspace uses the registered-client setup below. The registered-client
-profile supports the five Google Workspace endpoints listed there.
+profile supports the five Google Workspace endpoints listed there. Other
+providers require CIMD for this profile. Track live vendor acceptance in
+[#3679](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3679).
 
 Kestrel starts discovery with the native `server/discover` request over
 Streamable HTTP. When discovery returns an OAuth challenge, the MCP SDK
@@ -245,9 +247,11 @@ Select a connector URL with a documented read scope in **MCP connectors** or in
 Kestrel requests offline access during explicit consent and stores the refresh
 token with the existing encrypted agent grant for that connector. Keep the same
 agent data key, database, client registration, and Console origin across a
-restart. The original operator can select **Connect** to restore the grant and
+restart. The client secret file must remain readable for Connect and refresh.
+The original operator can select **Connect** to restore the grant and
 refresh an expired access token. Google can require consent again after a grant
-is revoked or expires.
+is revoked or expires. Removing the shared app from your Google account can
+revoke all five grants.
 
 Drive's metadata-only grant succeeded for `get_file_metadata` in the live test.
 Google rejected `search_files` under that grant. The broader read-only scope

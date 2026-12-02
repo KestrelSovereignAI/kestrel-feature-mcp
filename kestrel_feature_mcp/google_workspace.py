@@ -34,6 +34,10 @@ class GoogleWorkspaceClient:
     redirect_uri: str
     secret: SecretStr = field(repr=False)
 
+    def token_auth_parameters(self) -> dict[str, str]:
+        return {"token_endpoint_auth_method": GOOGLE_TOKEN_AUTH_METHOD,
+                "client_secret": self.secret.get_secret_value()}
+
     @classmethod
     def from_registration(cls, client_id: str, redirect_uri: str):
         if not re.fullmatch(r"[A-Za-z0-9_-]+\.apps\.googleusercontent\.com", client_id):
@@ -43,7 +47,7 @@ class GoogleWorkspaceClient:
             raise ValueError(f"Configure the Google client secret with {GOOGLE_CLIENT_SECRET_FILE}")
         try:
             with Path(path).open("rb") as source:
-                secret = source.read(513).decode("ascii").removesuffix("\n")
+                secret = source.read(514).decode("ascii").removesuffix("\n")
         except (OSError, UnicodeError, ValueError):
             raise ValueError("The registered Google client secret file could not be read") from None
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", secret):
