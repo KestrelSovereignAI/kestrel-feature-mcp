@@ -109,6 +109,8 @@ export function mountOAuthPanel(root, api = API, events = bus, browser = window)
             if (!owner.current()) return;
             status.textContent = error.status === 404 ? 'Enable OAuth in the MCP feature settings before connecting.'
                 : error.status === 403 ? 'This account or host cannot use OAuth here.'
+                : error.status === 409 && error.code === 'mcp_oauth_additional_scope_approval_required'
+                    ? 'This connector requested more access. Review the required scopes and start a new authorization.'
                 : error.status === 503 ? 'The outcome is uncertain. Refresh connections before another action; do not repeat it.'
                 : 'The request could not be completed. Check the URL and scopes, then refresh connections.';
         } finally {
