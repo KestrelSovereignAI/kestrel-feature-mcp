@@ -186,6 +186,19 @@ async def test_public_discovery_refuses_out_of_scope_or_malformed_scope_hints(
     assert b.peer.resource.witness == []
 
 
+async def test_native_sdk_401_scope_expansion_requires_new_approval(oauth_runtime):
+    b = oauth_runtime
+    b.peer.resource.settings['oauth']['challenge_scope'] = 'read write'
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 409
+    assert result.json() == {'error': {'code': 'mcp_oauth_additional_scope_approval_required'}}
+    assert not await b.host.database.fetch_all('SELECT * FROM mcp_oauth_credential_slots')
+    assert ('GET', '/authorize') not in b.peer.requests and ('POST', '/token') not in b.peer.requests
+    assert b.peer.resource.witness == []
+    assert not b.runtime.has_owners
+
+
 @pytest.mark.parametrize('metadata', [{'bearer_methods_supported': ['query']},
     {'dpop_bound_access_tokens_required': True}])
 async def test_public_discovery_refuses_an_incompatible_oauth_token_method(oauth_runtime, metadata):
