@@ -118,6 +118,10 @@ class GrantRejected(ValueError):
     """Safe diagnostic; never interpolate a token, callback or response body."""
 
 
+class AdditionalScopeApprovalRequired(GrantRejected):
+    """A valid OAuth authorization request exceeded the original approval."""
+
+
 class ResourceGrantRejected(GrantRejected):
     """The resource refused a grant already committed by its authorization server."""
 
@@ -128,6 +132,21 @@ class TaskObservationBlocked(GrantRejected):
     def __init__(self, reason: str, message: str):
         super().__init__(message)
         self.reason = reason
+
+
+def _valid_scope_tokens(scopes: frozenset[str]) -> bool:
+    return bool(scopes) and all(isinstance(scope, str) and scope
+        and all(33 <= ord(char) <= 126 and char not in {'"', '\\'} for char in scope)
+        for scope in scopes)
+
+
+def _require_approved_consent_scopes(value: str, approved: frozenset[str]) -> frozenset[str]:
+    scopes = frozenset(value.split(' '))
+    if not _valid_scope_tokens(scopes):
+        raise GrantRejected('OAuth consent requires well-formed scope tokens')
+    if not scopes <= approved:
+        raise AdditionalScopeApprovalRequired('OAuth consent requested scopes outside the approved grant')
+    return scopes
 
 
 def response_budget(value: int) -> int:
@@ -312,6 +331,8 @@ class GrantSelection:
             raise GrantRejected("Resource metadata must belong to the selected resource origin")
         if _origin(self.authorization_metadata) != issuer_origin:
             raise GrantRejected("Authorization metadata must belong to the selected issuer origin")
+        if not isinstance(self.scopes, frozenset) or not _valid_scope_tokens(self.scopes):
+            raise GrantRejected("Select explicit immutable OAuth scopes")
         if self.google is None:
             _origin(self.client_id)
             if not urlsplit(self.client_id).path.strip("/"):
@@ -320,11 +341,6 @@ class GrantSelection:
                 or self.client_id != self.google.client_id or self.redirect_uri != self.google.redirect_uri
                 or not self.scopes <= WORKSPACE_SCOPES.get(self.server_url, frozenset())):
             raise GrantRejected("The registered Google client requires its exact Workspace resource and read scopes")
-        if (not self.scopes or not isinstance(self.scopes, frozenset)
-                or any(not isinstance(scope, str) or not scope
-                       or any(c in {'"', '\\'} or c.isspace() or ord(c) < 33 or ord(c) > 126
-                                        for c in scope) for scope in self.scopes)):
-            raise GrantRejected("Select explicit immutable OAuth scopes")
 
 
 class VerifiedGrantPolicy:
@@ -426,11 +442,9 @@ class VerifiedGrantPolicy:
                 or len(query["state"][0]) < 16
                 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", query["code_challenge"][0])):
             raise GrantRejected("Authorization changed its approved PKCE/client/resource binding")
-        scopes = frozenset(query["scope"][0].split())
-        if not scopes or not scopes <= selected.scopes:
-            raise GrantRejected("The SDK requested scopes outside the approved grant")
         if self.redirected:
             raise GrantRejected("Cannot silently start another consent attempt")
+        scopes = _require_approved_consent_scopes(query["scope"][0], selected.scopes)
         self.requested_scopes = scopes
         self.redirected = True
         return query["state"][0]
@@ -493,8 +507,9 @@ class BootstrapPolicy:
         approved_grant_types = grant_types if 'offline_access' in selected.scopes else None
         requested = self._public_scope_hint or ' '.join(sorted(selected.scopes))
         scopes = get_client_metadata_scopes(requested, None, issuer, approved_grant_types)
-        if not scopes or not frozenset(scopes.split(' ')) <= selected.scopes:
-            raise GrantRejected('Published OAuth scopes are missing or exceed the approved grant')
+        if scopes is None:
+            raise GrantRejected('Published OAuth scopes are missing')
+        _require_approved_consent_scopes(scopes, selected.scopes)
         return self._verified.authorization_endpoint, self._verified.token_endpoint, scopes
 
     async def request(self, request):

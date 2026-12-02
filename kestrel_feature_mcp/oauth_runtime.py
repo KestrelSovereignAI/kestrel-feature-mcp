@@ -23,7 +23,7 @@ from .google_workspace import (
 from .oauth_acquisition import AuthorizationOperation
 from .oauth_credentials import OAuthConnectionCredential
 from .oauth_grants import OAuthGrantRejected, OAuthGrantStore, OAuthRefreshPending
-from .oauth_policy import ClientIdentity, GrantRejected, TaskObservationBlocked
+from .oauth_policy import AdditionalScopeApprovalRequired, ClientIdentity, GrantRejected, TaskObservationBlocked
 from .oauth_refresh import OAuthRefresher
 from .remote import remote_name_for_url, remote_owner
 from .tool_contract import MCPToolContractSnapshot
@@ -231,7 +231,10 @@ class OAuthRuntime:
         self._operations[authorization_handle] = _AuthorizationOwner(operation)
         operation.expected = await store.read_slot(context.principal_id, name)
         check()
-        return await operation.start()
+        try:
+            return await operation.start()
+        except AdditionalScopeApprovalRequired:
+            return {'handle': authorization_handle, 'disposition': 'additional_scope_approval_required'}
 
     async def complete(self, handle, context, check, value):
         owner = self._operations.get(handle)

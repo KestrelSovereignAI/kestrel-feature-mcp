@@ -166,15 +166,21 @@ async def test_public_discovery_uses_published_oauth_metadata_without_calling_to
     assert b.peer.resource.witness == ['owned-effect']
 
 
-@pytest.mark.parametrize('hint,approved', [
-    ('"read write"', ['read']), ('"read\twrite"', ['read', 'write']), ('read write', ['read', 'write'])])
-async def test_public_discovery_refuses_out_of_scope_or_malformed_scope_hints(oauth_runtime, hint, approved):
+@pytest.mark.parametrize('hint,approved,status,code', [
+    ('"read write"', ['read'], 409, 'mcp_oauth_additional_scope_approval_required'),
+    ('"read\twrite"', ['read', 'write'], 400, 'invalid_mcp_oauth_request'),
+    ('"read  write"', ['read', 'write'], 400, 'invalid_mcp_oauth_request'),
+    ('read write', ['read', 'write'], 400, 'invalid_mcp_oauth_request'),
+])
+async def test_public_discovery_refuses_out_of_scope_or_malformed_scope_hints(
+        oauth_runtime, hint, approved, status, code):
     b = oauth_runtime
     b.peer.resource.settings['oauth'].update(public_discovery=True,
         public_discovery_result={'versions': [LATEST_MODERN_VERSION], 'challenge': f'Bearer scope={hint}'})
     result = await b.client.post('/api/mcp/oauth/authorizations', json={
         'server_url': b.peer.selection.server_url, 'scopes': approved})
-    assert result.status_code == 400
+    assert result.status_code == status
+    assert result.json() == {'error': {'code': code}}
     assert not await b.host.database.fetch_all('SELECT * FROM mcp_oauth_credential_slots')
     assert ('GET', '/authorize') not in b.peer.requests and ('POST', '/token') not in b.peer.requests
     assert b.peer.resource.witness == []
