@@ -188,12 +188,19 @@ connections or pending authorizations must be retired before changing settings.
 
 ### Google Workspace connectors
 
-Install a Core build that supports `registered_clients` in the MCP OAuth host
-policy. In the project's Google Auth Platform, create one web OAuth client
+Install Core 0.66.14 or a newer build that supports `registered_clients` in
+the MCP OAuth host policy. In Google Auth Platform, create one web OAuth client
 marked **Use this client for an AI-powered agent**. Register the exact
 `https://<console-host>/oauth/mcp/callback` URI. Enable each selected Workspace
 API and its corresponding MCP service in that project.
 [Google Workspace setup](https://developers.google.com/workspace/guides/configure-mcp-servers/)
+
+For a single-account installation, create the Google Cloud project and client in
+**Personal mode** using that account. Google exempts Personal mode from the
+seven-day Testing limit. An existing External project requires a separate
+Personal mode project and a new client. After the new client is ready, use
+**Disconnect locally** for each old grant, then authorize each connector for the
+new client. [Google Auth Platform audience settings](https://support.google.com/cloud/answer/15549945)
 
 For a loopback-bound Console, use the exact `http://localhost:<port>` for
 `KESTREL_MCP_OAUTH_CONSOLE_ORIGIN` and set `"loopback_registered_only": true`
@@ -229,7 +236,7 @@ Select a connector URL with a documented read scope in **MCP connectors** or in
 | Service | Scope for a first read | Tool |
 | --- | --- | --- |
 | Gmail | `gmail.labels.readonly` | `list_labels` |
-| Drive | `drive.metadata.readonly` | `search_files` |
+| Drive | `drive.readonly` | `search_files` |
 | Docs | `documents.readonly` | Read a document by ID |
 | Slides | `presentations.readonly` | Read a presentation by ID |
 | Sheets | `spreadsheets.readonly` | `get_spreadsheet` |
@@ -240,6 +247,11 @@ agent data key, database, client registration, and Console origin across a
 restart. The original operator can select **Connect** to restore the grant and
 refresh an expired access token. Google can require consent again after a grant
 is revoked or expires.
+
+Drive's metadata-only grant succeeded for `get_file_metadata` in the live test.
+Google rejected `search_files` under that grant. The broader read-only scope
+allows search and reading file contents.
+[Google Drive scope reference](https://developers.google.com/workspace/drive/api/guides/api-specific-auth#drive-api-scopes)
 
 Verify live consent, read-only tool calls and refresh after restart before
 marking Google Workspace acceptance complete in the epic.
