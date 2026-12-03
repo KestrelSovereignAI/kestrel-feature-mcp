@@ -23,7 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = [
-    "kestrel-sovereign>=0.66.9,<1",
+    "kestrel-sovereign>=0.66.14,<1",
     "packaging",
     "pytest>=8.0.0",
     "pytest-asyncio>=1.4.0",

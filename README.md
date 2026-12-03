@@ -421,7 +421,7 @@ dispatch, refresh, dormant restart and local disconnect. They establish neither
 real-vendor compatibility nor the remaining full permission acceptance gate.
 
 ```bash
-uv pip install -e ".[test]"
+uv sync --locked --extra test
 uv run pytest
 ```
 
