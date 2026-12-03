@@ -351,6 +351,9 @@ When an MCP server allows public discovery, **Authorize connector** uses the
 server's published OAuth metadata to start consent. Without a scope hint from
 the server, consent requests the scopes you selected.
 The connector can be authorized before agent tools are mounted or called.
+If the provider requests additional scopes, the Console closes that
+authorization attempt. Check the connector's documentation for the required
+scopes before starting a new approval.
 
 Registry HTTPS requests use the SDK's canonical URL policy and pinned transport,
 with native TLS verification, no redirects and no proxy-environment routing.
@@ -723,7 +726,7 @@ An unfinished close retains its original owner and is retried before re-enable.
 Version 0.8.0 introduced the native components described below; 0.9.0 added
 completed post-tool policy, 0.10.0 added private initial result associations,
 and 0.10.1 added ownership through physical HTTP delivery.
-Version 0.25 uses Core 0.66.14 or newer and SDK 0.55.0 or newer for native
+Version 0.25 uses Core 0.66.16 or newer and SDK 0.55.0 or newer for native
 Apps, OAuth, Google Workspace and durable tool outcome contracts.
 Initial publication and result associations are detailed below.
 An unsupported host is refused before connecting or saving enablement.

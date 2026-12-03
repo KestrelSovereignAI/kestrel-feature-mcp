@@ -903,6 +903,37 @@ async def test_unsupported_native_host_cannot_enable_oauth_or_start_consent(
     assert not b.feature._remote_connections
 
 
+async def test_core_without_scope_approval_contract_cannot_enable_oauth(
+    oauth_runtime, monkeypatch,
+):
+    from kestrel_feature_mcp import host_configuration
+
+    b = oauth_runtime
+    await b.feature.set_config({'oauth': {'enabled': False}})
+    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.15')
+    before = await b.feature.get_config()
+    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.16 or newer'):
+        await b.feature.set_config({'oauth': {'enabled': True}})
+    assert await b.feature.get_config() == before
+    assert b.feature._oauth_host is b.feature._oauth_runtime is None
+    assert not b.peer.requests and not b.peer.resource.requests
+
+
+async def test_unsupported_core_cannot_restore_an_enabled_oauth_host(oauth_runtime, monkeypatch):
+    from kestrel_feature_mcp import host_configuration
+
+    b = oauth_runtime
+    configuration = await b.feature.get_config()
+    assert configuration['oauth']['enabled']
+    await b.feature._close_oauth()
+    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.15')
+    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.16 or newer'):
+        await b.feature.initialize()
+    assert await b.feature.get_config() == configuration
+    assert b.feature._oauth_host is b.feature._oauth_runtime is b.feature._oauth_maintenance is None
+    assert not b.runtime.has_owners and not b.peer.requests and not b.peer.resource.requests
+
+
 async def test_native_host_reinitialization_requires_the_outcome_contract(oauth_runtime):
     from kestrel_feature_mcp.feature import MCPHostCapabilityError
 
