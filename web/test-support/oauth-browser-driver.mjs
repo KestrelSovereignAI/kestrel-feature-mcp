@@ -64,7 +64,7 @@ try {
     await page.getByRole('button', { name: 'Authorize connector', exact: true }).click();
     if (configuration.mode === 'scope-approval') {
         await expect(page.getByRole('status')).toHaveText(
-            'This connector requested more access. Review the required scopes and start a new authorization.');
+            'This connector requested more access. Check its documentation for the required scopes, then start a new authorization.');
         expect(new URL(page.url()).origin).toBe(origin);
         expect(requests.filter(request => request.method === 'POST' && new URL(request.url).pathname.endsWith('/authorizations')))
             .toHaveLength(1);

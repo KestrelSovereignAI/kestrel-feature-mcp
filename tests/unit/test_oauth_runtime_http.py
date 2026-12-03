@@ -184,6 +184,7 @@ async def test_public_discovery_refuses_out_of_scope_or_malformed_scope_hints(
     assert not await b.host.database.fetch_all('SELECT * FROM mcp_oauth_credential_slots')
     assert ('GET', '/authorize') not in b.peer.requests and ('POST', '/token') not in b.peer.requests
     assert b.peer.resource.witness == []
+    assert not b.runtime.has_owners
 
 
 async def test_native_sdk_401_scope_expansion_requires_new_approval(oauth_runtime):
