@@ -381,8 +381,8 @@ class VerifiedGrantPolicy:
             raise GrantRejected("The selected issuer does not support this PKCE code flow")
         if document.get("authorization_response_iss_parameter_supported") is not True:
             raise GrantRejected("The selected issuer does not advertise authorization-response issuer validation")
-        if (selected.google is not None and metadata.grant_types_supported is not None
-                and not {"authorization_code", "refresh_token"} <= set(metadata.grant_types_supported)):
+        if (selected.google is not None
+                and not {"authorization_code", "refresh_token"} <= set(metadata.grant_types_supported or [])):
             raise GrantRejected("Google Workspace requires authorization code and refresh grants")
         method = "none" if selected.google is None else GOOGLE_TOKEN_AUTH_METHOD
         if method not in (metadata.token_endpoint_auth_methods_supported or []):

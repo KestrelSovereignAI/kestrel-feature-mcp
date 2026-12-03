@@ -127,7 +127,15 @@ def test_one_google_secret_cannot_authenticate_two_registered_clients():
         OAuthRuntime._google_registration(gmail, {"registered_clients": [first, second]})
 
 
-async def owned_console(owners, create_agent, path, key, url):
+def test_registered_non_workspace_resource_cannot_use_the_google_client():
+    url = "https://other.example/mcp"
+    registration = {"server_urls": [url], "issuer": GOOGLE_ISSUER, "resource_parameter": False,
+                    "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT, "client_id": CLIENT_ID}
+    with pytest.raises(GrantRejected, match="Configure the host registration"):
+        OAuthRuntime._google_client(url, {"registered_clients": [registration]})
+
+
+async def owned_console(owners, create_agent, path, key, url, *, registered=True):
     database = SQLiteBackend(str(path))
     await database.connect()
     agent = await create_agent(did=OWNER, connected_backend=database)
@@ -145,7 +153,7 @@ async def owned_console(owners, create_agent, path, key, url):
             "client_id": CLIENT_ID, "issuer": GOOGLE_ISSUER,
             "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT,
             "server_urls": [url], "resource_parameter": False,
-        }])
+        }] if registered else [])
     client = await owners.enter_async_context(httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), base_url="https://console.example",
         headers={"X-API-Key": key}))
@@ -179,6 +187,11 @@ async def check_task_refresh_without_secret(feature, name, recorded, monkeypatch
     assert refused.value.reason == "credential_unavailable"
     assert paced.is_set() and recorded == exchanges
     assert await store.read_slot(principal, name) == grant
+    lease.policy = policy.model_copy(update={"registered_clients": ()})
+    with pytest.raises(TaskObservationBlocked, match="registration is unavailable") as refused:
+        await runtime.task_grant_binding(lease, lambda: None, pace=True)
+    assert refused.value.reason == "credential_unavailable"
+    assert recorded == exchanges and await store.read_slot(principal, name) == grant
 
 
 def pin_owned_peers(peers, bundle, set_attribute, set_environment):
@@ -216,6 +229,7 @@ async def refresh_child(config):
         if expected_state is not None:
             with pytest.raises(GrantRejected, match="token request failed"):
                 await refresher.run(original, lambda: None)
+            await refresher.retire()
             restored = await store.read_slot(PRINCIPAL, CONNECTION)
             assert restored.state == expected_state
             if expected_state == "active":
@@ -236,6 +250,7 @@ async def refresh_child(config):
 @pytest.mark.parametrize(("product", "mutation"), [
     ("gmail", None), ("drive", None), ("docs", None), ("slides", None), ("sheets", None),
     ("gmail", "token_endpoint"), ("gmail", "issuer"), ("gmail", "no_refresh_grant"),
+    ("gmail", "omitted_grant_types"),
     ("drive", "over_scope"),
     ("drive", "no_refresh"), ("drive", "invalid_client"),
     ("drive", "invalid_grant"), ("drive", "ambiguous_refresh"),
@@ -296,7 +311,7 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
     async def metadata(request):
         assert not request.headers.get("authorization")
         recorded.append("issuer")
-        return JSONResponse({
+        value = {
             "issuer": GOOGLE_ISSUER + ("/" if mutation == "issuer" else ""),
             "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT,
             "token_endpoint": GOOGLE_TOKEN_ENDPOINT + ("/elsewhere" if mutation == "token_endpoint" else ""),
@@ -306,7 +321,10 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             "token_endpoint_auth_methods_supported": ["client_secret_post"],
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": True,
-        })
+        }
+        if mutation == "omitted_grant_types":
+            value.pop("grant_types_supported")
+        return JSONResponse(value)
 
     async def authorize(request):
         assert not request.headers.get("authorization")
@@ -397,6 +415,17 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
                 connection = response.json()["connection_id"]
                 if product == "gmail":
                     await check_task_refresh_without_secret(feature, connection, recorded, monkeypatch)
+            if product == "gmail":
+                async with AsyncExitStack() as invalid:
+                    _, feature, client = await owned_console(invalid, native_tool_effect_agent,
+                        database_path, key, url, registered=False)
+                    row = (await client.get(root + "/connections")).raise_for_status().json()["connections"][0]
+                    assert row["state"] == "authorized" and not row["connected"]
+                    requests = list(recorded)
+                    refused = await client.post(root + "/connections/" + connection + "/connect",
+                                                json={"refresh": True})
+                    assert refused.status_code == 503 and recorded == requests
+                    assert not feature._remote_connections
             async with AsyncExitStack() as restarted:
                 _agent, feature, client = await owned_console(restarted, native_tool_effect_agent,
                                                               database_path, key, url)
@@ -419,7 +448,7 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             connection_id=CONNECTION, server_url=url, scopes=frozenset({scope}), identity=chosen,
             budgets=BUDGET, check=lambda: None, expected=None, acknowledge_unknown=False, close_seconds=4)
         owners.push_async_callback(attempt.retire)
-        if mutation in {"issuer", "token_endpoint", "no_refresh_grant"}:
+        if mutation in {"issuer", "token_endpoint", "no_refresh_grant", "omitted_grant_types"}:
             with pytest.raises(GrantRejected):
                 await attempt.start()
             assert recorded == ["discover", "prm", "issuer"]
@@ -436,6 +465,7 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
         if mutation in {"over_scope", "no_refresh"}:
             with pytest.raises(GrantRejected):
                 await attempt.complete(returned, lambda: None)
+            await attempt.retire()
             assert (await store.read_slot(PRINCIPAL, CONNECTION)).state == "exchanging"
             return
         result = await attempt.complete(returned, lambda: None)
