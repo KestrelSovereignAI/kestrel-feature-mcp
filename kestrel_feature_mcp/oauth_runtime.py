@@ -87,12 +87,14 @@ class OAuthRuntime:
 
     @staticmethod
     def _google_registration(server_url, identity):
-        clients = identity.get('registered_clients', ())
+        clients = identity['registered_clients']
         registration = next((client for client in clients
                              if server_url in client['server_urls']), None)
-        if server_url not in WORKSPACE_SCOPES and registration is None:
+        if server_url not in WORKSPACE_SCOPES:
+            if registration is not None:
+                raise GrantRejected('Registered OAuth is supported only for Google Workspace resources')
             return None
-        if (server_url not in WORKSPACE_SCOPES or registration is None
+        if (registration is None
                 or registration['issuer'] != GOOGLE_ISSUER
                 or registration['authorization_endpoint'] != GOOGLE_AUTHORIZATION_ENDPOINT
                 or registration['resource_parameter'] is not False):

@@ -191,8 +191,8 @@ connections or pending authorizations must be retired before changing settings.
 
 ### Google Workspace connectors
 
-Install Core 0.66.14 or a newer build that supports `registered_clients` in
-the MCP OAuth host policy. In Google Auth Platform, create one web OAuth client
+Use the [supported Core release](#runtime-requirements) with `registered_clients`
+in the MCP OAuth host policy. In Google Auth Platform, create one web OAuth client
 marked **Use this client for an AI-powered agent**. Register the exact
 `https://<console-host>/oauth/mcp/callback` URI. Enable each selected Workspace
 API and its corresponding MCP service in that project.
@@ -210,10 +210,13 @@ For a loopback-bound Console, use the exact `http://localhost:<port>` for
 in the host policy. Register the matching localhost callback with Google.
 [Google redirect rules](https://developers.google.com/identity/protocols/oauth2/web-server#uri-validation)
 
-Set `KESTREL_MCP_GOOGLE_CLIENT_SECRET_FILE` to a locally readable secret mount
-containing the client secret. Put the client ID and selected URLs in the existing
-`KESTREL_MCP_OAUTH_POLICY` JSON. This example enables the shared registration for
-all five services. The secret is supplied only to Google's token endpoint.
+Set `KESTREL_MCP_GOOGLE_CLIENT_SECRET_FILE` to a secret file readable by the
+Console process only. Use mode 0600 on a regular file. Copy the client secret
+value from Google into the file as plain text on one line. For a downloaded
+client JSON document, use just the `client_secret` value. Put the client ID and
+selected URLs in the existing `KESTREL_MCP_OAUTH_POLICY` JSON. This example
+enables the shared registration for all five services. The secret is supplied
+only to Google's token endpoint.
 
 ```json
 {
@@ -252,6 +255,17 @@ The original operator can select **Connect** to restore the grant and
 refresh an expired access token. Google can require consent again after a grant
 is revoked or expires. Removing the shared app from your Google account can
 revoke all five grants.
+
+Use Gmail's `gmail.metadata` scope on its own for metadata-only reads. Choose
+`gmail.readonly` for search or message contents.
+[Gmail MCP label scopes](https://developers.google.com/workspace/gmail/api/reference/mcp/tools_list/list_labels) ·
+[Gmail search scope requirements](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list)
+
+If the registration or secret becomes unavailable, the saved grant remains
+authorized and Connect reports the configuration problem. Restore the original
+registration and a valid secret for that client before retrying Connect. If
+the Connections panel reports an interrupted refresh, use its reauthorization
+flow to replace the grant.
 
 Drive's metadata-only grant succeeded for `get_file_metadata` in the live test.
 Google rejected `search_files` under that grant. The broader read-only scope
@@ -709,9 +723,8 @@ An unfinished close retains its original owner and is retried before re-enable.
 Version 0.8.0 introduced the native components described below; 0.9.0 added
 completed post-tool policy, 0.10.0 added private initial result associations,
 and 0.10.1 added ownership through physical HTTP delivery.
-Version 0.22 uses Core 0.66.9 or newer and SDK 0.55.0 or newer for native
-Apps, OAuth and durable tool outcome contracts. The Google Workspace profile
-in 0.25 requires Core 0.66.14 or newer.
+Version 0.25 uses Core 0.66.14 or newer and SDK 0.55.0 or newer for native
+Apps, OAuth, Google Workspace and durable tool outcome contracts.
 Initial publication and result associations are detailed below.
 An unsupported host is refused before connecting or saving enablement.
 The host must declare `supports_durable_tool_effects` as exactly `True`.

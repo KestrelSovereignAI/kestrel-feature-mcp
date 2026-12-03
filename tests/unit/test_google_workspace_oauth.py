@@ -18,6 +18,7 @@ import httpx2
 import pytest
 from kestrel_sdk.security.outbound import assert_safe_url, pinned_httpx2_async_transport
 from mcp import types
+from pydantic import SecretStr
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.routing import Route
@@ -29,7 +30,9 @@ from kestrel_feature_mcp.google_workspace import (
 from kestrel_feature_mcp import MCPAgent
 from kestrel_feature_mcp.oauth_acquisition import AuthorizationOperation
 from kestrel_feature_mcp.oauth_grants import OAuthGrantBinding, OAuthGrantStore
-from kestrel_feature_mcp.oauth_policy import GrantRejected, TaskObservationBlocked
+from kestrel_feature_mcp.oauth_policy import (
+    GrantRejected, GrantSelection, TaskObservationBlocked, validate_token_request,
+)
 from kestrel_feature_mcp.oauth_refresh import OAuthRefresher
 from kestrel_feature_mcp.oauth_runtime import OAuthRuntime
 from kestrel_feature_mcp.remote import remote_owner
@@ -49,6 +52,28 @@ OWNER = "did:test:workspace"
 PRINCIPAL = "workspace-operator"
 CONNECTION = "owned-workspace-resource"
 BUDGET = {"network_seconds": 4, "response_max_bytes": 65536}
+
+
+@pytest.mark.parametrize(("changed_fields", "message"), [
+    ({"client_secret": None}, "did not authenticate the registered client"),
+    ({"client_secret": "incorrect-secret"}, "did not authenticate the registered client"),
+    ({"resource": "https://gmailmcp.googleapis.com/mcp/v1"}, "fields outside this client profile"),
+])
+async def test_google_token_request_requires_the_original_client_authentication(changed_fields, message):
+    url = "https://gmailmcp.googleapis.com/mcp/v1"
+    google = GoogleWorkspaceClient(CLIENT_ID, CALLBACK, SecretStr(SECRET))
+    selected = GrantSelection(url, url, GOOGLE_ISSUER,
+        "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1",
+        GOOGLE_ISSUER + "/.well-known/oauth-authorization-server",
+        CLIENT_ID, CALLBACK, WORKSPACE_SCOPES[url], google)
+    fields = {"client_id": CLIENT_ID, "client_secret": SECRET, "grant_type": "refresh_token",
+              "refresh_token": "owned-offline-grant"}
+    approved = httpx2.Request("POST", GOOGLE_TOKEN_ENDPOINT, data=fields)
+    await validate_token_request(approved, selected, grant_type="refresh_token")
+    changed = {key: value for key, value in (fields | changed_fields).items() if value is not None}
+    request = httpx2.Request("POST", GOOGLE_TOKEN_ENDPOINT, data=changed)
+    with pytest.raises(GrantRejected, match=message):
+        await validate_token_request(request, selected, grant_type="refresh_token")
 
 
 @pytest.mark.parametrize(("client_id", "file", "expected"), [
@@ -131,7 +156,7 @@ def test_registered_non_workspace_resource_cannot_use_the_google_client():
     url = "https://other.example/mcp"
     registration = {"server_urls": [url], "issuer": GOOGLE_ISSUER, "resource_parameter": False,
                     "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT, "client_id": CLIENT_ID}
-    with pytest.raises(GrantRejected, match="Configure the host registration"):
+    with pytest.raises(GrantRejected, match="Registered OAuth is supported only for Google Workspace"):
         OAuthRuntime._google_client(url, {"registered_clients": [registration]})
 
 
@@ -227,7 +252,7 @@ async def refresh_child(config):
         owners.push_async_callback(refresher.retire)
         expected_state = config["refresh_error_state"]
         if expected_state is not None:
-            with pytest.raises(GrantRejected, match="token request failed"):
+            with pytest.raises(GrantRejected, match=config["refresh_error_message"]):
                 await refresher.run(original, lambda: None)
             await refresher.retire()
             restored = await store.read_slot(PRINCIPAL, CONNECTION)
@@ -249,10 +274,12 @@ async def refresh_child(config):
 
 @pytest.mark.parametrize(("product", "mutation"), [
     ("gmail", None), ("drive", None), ("docs", None), ("slides", None), ("sheets", None),
-    ("gmail", "token_endpoint"), ("gmail", "issuer"), ("gmail", "no_refresh_grant"),
-    ("gmail", "omitted_grant_types"),
+    ("gmail", "token_endpoint"), ("gmail", "authorization_endpoint"),
+    ("gmail", "issuer"), ("gmail", "no_refresh_grant"), ("gmail", "omitted_grant_types"),
+    ("gmail", "wrong_auth_method"), ("gmail", "wrong_resource"), ("gmail", "wrong_resource_issuer"),
     ("drive", "over_scope"),
-    ("drive", "no_refresh"), ("drive", "invalid_client"),
+    ("drive", "no_refresh"), ("drive", "no_initial_expiry"), ("drive", "no_refresh_expiry"),
+    ("drive", "invalid_client"),
     ("drive", "invalid_grant"), ("drive", "ambiguous_refresh"),
     ("gmail", "native_console"), ("drive", "native_console"), ("docs", "native_console"),
     ("slides", "native_console"), ("sheets", "native_console"),
@@ -260,8 +287,6 @@ async def refresh_child(config):
 ])
 async def test_registered_google_code_and_refresh(product, mutation, owned_oauth_key, tmp_path, monkeypatch,
                                                   native_tool_effect_agent):
-    if mutation == "native_console" and "registered_clients" not in MCPOAuthHostPolicy.model_fields:
-        pytest.skip("This Console integration requires Core's registered-client contract")
     url = f"https://{product}mcp.googleapis.com/mcp/v1"
     scope = ("https://www.googleapis.com/auth/drive.readonly"
              if product == "docs" and mutation == "native_console" else sorted(WORKSPACE_SCOPES[url])[0])
@@ -306,19 +331,23 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
     async def protected(request):
         assert not request.headers.get("authorization")
         recorded.append("prm")
-        return JSONResponse({"resource": url, "authorization_servers": [GOOGLE_ISSUER + "/"]})
+        resource_url = url.removesuffix("/v1") if mutation == "wrong_resource" else url
+        issuer_url = "https://other.example" if mutation == "wrong_resource_issuer" else GOOGLE_ISSUER + "/"
+        return JSONResponse({"resource": resource_url, "authorization_servers": [issuer_url]})
 
     async def metadata(request):
         assert not request.headers.get("authorization")
         recorded.append("issuer")
         value = {
             "issuer": GOOGLE_ISSUER + ("/" if mutation == "issuer" else ""),
-            "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT,
+            "authorization_endpoint": (GOOGLE_AUTHORIZATION_ENDPOINT + "/elsewhere"
+                                       if mutation == "authorization_endpoint" else GOOGLE_AUTHORIZATION_ENDPOINT),
             "token_endpoint": GOOGLE_TOKEN_ENDPOINT + ("/elsewhere" if mutation == "token_endpoint" else ""),
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code"] if mutation == "no_refresh_grant"
                 else ["authorization_code", "refresh_token"],
-            "token_endpoint_auth_methods_supported": ["client_secret_post"],
+            "token_endpoint_auth_methods_supported": ["none" if mutation == "wrong_auth_method"
+                                                       else "client_secret_post"],
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": True,
         }
@@ -356,12 +385,16 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
                 result["refresh_token"] = "owned-offline-grant"
             if mutation == "over_scope":
                 result["scope"] += " https://www.googleapis.com/auth/drive"
+            if mutation == "no_initial_expiry":
+                del result["expires_in"]
         else:
             assert kind == "refresh_token" and fields["refresh_token"] == ["owned-offline-grant"]
             if refresh_error is not None:
                 status, error, _ = refresh_error
                 return JSONResponse({"error": error}, status_code=status)
             result = {"access_token": "owned-fresh-access", "expires_in": 3600, "token_type": "Bearer"}
+            if mutation == "no_refresh_expiry":
+                del result["expires_in"]
         return JSONResponse(result)
 
     resource = Starlette(routes=[
@@ -448,10 +481,24 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             connection_id=CONNECTION, server_url=url, scopes=frozenset({scope}), identity=chosen,
             budgets=BUDGET, check=lambda: None, expected=None, acknowledge_unknown=False, close_seconds=4)
         owners.push_async_callback(attempt.retire)
-        if mutation in {"issuer", "token_endpoint", "no_refresh_grant", "omitted_grant_types"}:
-            with pytest.raises(GrantRejected):
+        discovery_error = {
+            "issuer": "changed the selected issuer",
+            "token_endpoint": "endpoints changed their registered binding",
+            "authorization_endpoint": "endpoints changed their registered binding",
+            "no_refresh_grant": "requires authorization code and refresh grants",
+            "omitted_grant_types": "requires authorization code and refresh grants",
+            "wrong_auth_method": "does not advertise registered-client token authentication",
+            "wrong_resource": "requires its exact Workspace resource",
+            "wrong_resource_issuer": "requires its exact Workspace resource",
+        }.get(mutation)
+        if discovery_error is not None:
+            with pytest.raises(GrantRejected, match=discovery_error):
                 await attempt.start()
-            assert recorded == ["discover", "prm", "issuer"]
+            expected_requests = ["discover", "prm"]
+            if mutation not in {"wrong_resource", "wrong_resource_issuer"}:
+                expected_requests.append("issuer")
+            assert recorded == expected_requests
+            assert await store.read_slot(PRINCIPAL, CONNECTION) is None
             return
         start = await attempt.start()
         assert start["issuer"] == GOOGLE_ISSUER and start["resource"] == url
@@ -462,8 +509,13 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             response = await browser.get(start["authorization_url"])
         returned = {key: values[0] for key, values in
                     parse_qs(urlsplit(response.headers["location"]).query).items()}
-        if mutation in {"over_scope", "no_refresh"}:
-            with pytest.raises(GrantRejected):
+        receipt_error = {
+            "over_scope": "changed its original approved grant",
+            "no_refresh": "did not issue a refreshable offline grant",
+            "no_initial_expiry": "did not issue a refreshable offline grant",
+        }.get(mutation)
+        if receipt_error is not None:
+            with pytest.raises(GrantRejected, match=receipt_error):
                 await attempt.complete(returned, lambda: None)
             await attempt.retire()
             assert (await store.read_slot(PRINCIPAL, CONNECTION)).state == "exchanging"
@@ -478,12 +530,18 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             assert SECRET.encode() not in stored.read_bytes()
         if product in {"gmail", "drive"}:
             await asyncio.sleep(max(0, payload.tokens.expires_at - time.time()) + 0.02)
+            refresh_error_state = refresh_error[2] if refresh_error is not None else None
+            refresh_error_message = "token request failed"
+            if mutation == "no_refresh_expiry":
+                refresh_error_state = "refreshing"
+                refresh_error_message = "refresh changed its original approved grant"
             child = await asyncio.create_subprocess_exec(sys.executable, "-m", "tests.unit.test_google_workspace_oauth",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             try:
                 _, stderr = await asyncio.wait_for(child.communicate(json.dumps({
                     "peers": peers, "certificate": str(bundle), "database": str(database_path),
-                    "refresh_error_state": refresh_error[2] if refresh_error is not None else None,
+                    "refresh_error_state": refresh_error_state,
+                    "refresh_error_message": refresh_error_message,
                 }).encode()), 15)
             finally:
                 if child.returncode is None:
