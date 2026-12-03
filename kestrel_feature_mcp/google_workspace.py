@@ -2,8 +2,8 @@
 
 from dataclasses import dataclass, field
 import os
-from pathlib import Path
 import re
+import stat
 
 from pydantic import SecretStr
 
@@ -46,7 +46,10 @@ class GoogleWorkspaceClient:
         if not path:
             raise ValueError(f"Configure the Google client secret with {GOOGLE_CLIENT_SECRET_FILE}")
         try:
-            with Path(path).open("rb") as source:
+            nonblocking = getattr(os, "O_NONBLOCK", 0)
+            with open(path, "rb", opener=lambda path, flags: os.open(path, flags | nonblocking)) as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise OSError("Expected a regular file")
                 secret = source.read(514).decode("ascii").removesuffix("\n")
         except (OSError, UnicodeError, ValueError):
             raise ValueError("The registered Google client secret file could not be read") from None

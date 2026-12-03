@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -101,6 +102,25 @@ def test_registered_google_client_accepts_a_complete_maximum_size_secret(tmp_pat
     path.write_text("a" * 512 + "\n")
     monkeypatch.setenv(GOOGLE_CLIENT_SECRET_FILE, str(path))
     assert len(GoogleWorkspaceClient.from_registration(CLIENT_ID, CALLBACK).secret.get_secret_value()) == 512
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Named file descriptors require POSIX")
+def test_registered_google_client_refuses_a_fifo_without_waiting_for_a_writer(tmp_path):
+    path = tmp_path / "secret"
+    os.mkfifo(path, 0o600)
+    script = """
+import sys
+from kestrel_feature_mcp.google_workspace import GoogleWorkspaceClient
+
+try:
+    GoogleWorkspaceClient.from_registration(*sys.argv[1:])
+except ValueError as error:
+    assert "secret file could not be read" in str(error)
+else:
+    raise AssertionError("The Google secret must be stored in a regular file")
+"""
+    subprocess.run([sys.executable, "-c", script, CLIENT_ID, CALLBACK],
+        env={**os.environ, GOOGLE_CLIENT_SECRET_FILE: str(path)}, check=True, timeout=5)
 
 
 @pytest.mark.parametrize("change", [
