@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextvars
 from copy import deepcopy
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+
+from packaging.version import Version
 
 from kestrel_sdk.features.contributions import WaitProviderRegistration
 from kestrel_sdk.features.ui import UIContributions
@@ -18,6 +21,9 @@ from .oauth_grants import initialize_grant_schema
 from .oauth_runtime import OAuthRuntime, OAuthSettings
 from .input_runtime import InputSettings, MCPInputRuntime
 from .task_runtime import TaskSettings, MCPTaskRuntime
+
+
+MCP_OAUTH_CORE_MINIMUM = Version('0.66.16')
 
 
 class MCPHostFeatureMixin(MCPAppsFeatureMixin):
@@ -128,9 +134,8 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
                     raise TypeError("MCP Apps require Core's authenticated physical View host")
                 require_owned_call_host(self.agent)
                 apps = apps.model_copy(update={'host': validate(apps.host)})
-            if oauth.enabled and (getattr(self.agent, 'supports_mcp_oauth_host', None) is not True
-                    or not callable(getattr(self.agent, 'create_mcp_oauth_host', None))):
-                raise TypeError("MCP OAuth requires Core's authenticated native OAuth host")
+            if oauth.enabled:
+                self._require_oauth_host_contract()
             if inputs.enabled:
                 validate = getattr(self.agent, 'validate_mcp_input_host_configuration', None)
                 if getattr(self.agent, 'supports_mcp_input_host', None) is not True or not callable(validate):
@@ -153,6 +158,8 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
     async def _start_configured_hosts(self):
         if self._apps_settings.enabled or self._oauth_settings.enabled or self._input_settings.enabled:
             self._require_governed_host()
+        if self._oauth_settings.enabled:
+            self._require_oauth_host_contract()
         # Readiness refusal does not consume an existing owner's cleanup
         # failure. Explicit shutdown/re-enable joins that original owner.
         if self._apps_settings.enabled and self._apps_host is not None:
@@ -205,6 +212,18 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
         await host.close()
         if host.retired:
             self._input_host = self._input_runtime = None
+
+    def _require_oauth_host_contract(self):
+        if (getattr(self.agent, 'supports_mcp_oauth_host', None) is not True
+                or not callable(getattr(self.agent, 'create_mcp_oauth_host', None))):
+            raise TypeError("MCP OAuth requires Core's authenticated native OAuth host")
+        requirement = f'MCP OAuth requires Core {MCP_OAUTH_CORE_MINIMUM} or newer'
+        try:
+            installed = Version(version('kestrel-sovereign'))
+        except PackageNotFoundError as error:
+            raise TypeError(requirement) from error
+        if installed < MCP_OAUTH_CORE_MINIMUM:
+            raise TypeError(requirement)
 
     def _require_oauth_ready(self):
         if (self._oauth_host is None or self._oauth_host.retired

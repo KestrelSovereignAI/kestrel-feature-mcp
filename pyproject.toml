@@ -1,6 +1,6 @@
 [project]
 name = "kestrel-feature-mcp"
-version = "0.24.0"
+version = "0.25.0"
 description = "Model Context Protocol (MCP) server management for Kestrel Sovereign agents"
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,6 +13,7 @@ dependencies = [
     "docker>=7.1.0",
     "requests>=2.34.2",
     "mcp>=2.3,<3",
+    "packaging",
     "jsonschema>=4.26,<5",
     "idna>=3",
     "referencing>=0.37",
@@ -23,8 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = [
-    "kestrel-sovereign>=0.66.9,<1",
-    "packaging",
+    "kestrel-sovereign>=0.66.16,<1",
     "pytest>=8.0.0",
     "pytest-asyncio>=1.4.0",
     "pytest-timeout>=2.3.1",

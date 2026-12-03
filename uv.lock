@@ -1553,7 +1553,7 @@ wheels = [
 
 [[package]]
 name = "kestrel-feature-mcp"
-version = "0.24.0"
+version = "0.25.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -1563,6 +1563,7 @@ dependencies = [
     { name = "jsonschema" },
     { name = "kestrel-sovereign-sdk", extra = ["crypto", "httpx2"] },
     { name = "mcp" },
+    { name = "packaging" },
     { name = "pydantic" },
     { name = "referencing" },
     { name = "requests" },
@@ -1574,7 +1575,6 @@ dependencies = [
 test = [
     { name = "cryptography" },
     { name = "kestrel-sovereign" },
-    { name = "packaging" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-timeout" },
@@ -1588,10 +1588,10 @@ requires-dist = [
     { name = "docker", specifier = ">=7.1.0" },
     { name = "idna", specifier = ">=3" },
     { name = "jsonschema", specifier = ">=4.26,<5" },
-    { name = "kestrel-sovereign", marker = "extra == 'test'", specifier = ">=0.66.9,<1" },
+    { name = "kestrel-sovereign", marker = "extra == 'test'", specifier = ">=0.66.16,<1" },
     { name = "kestrel-sovereign-sdk", extras = ["crypto", "httpx2"], specifier = ">=0.55.0,<1" },
     { name = "mcp", specifier = ">=2.3,<3" },
-    { name = "packaging", marker = "extra == 'test'" },
+    { name = "packaging" },
     { name = "pydantic", specifier = ">=2.12,<3" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1.4.0" },
@@ -1716,7 +1716,7 @@ all = [
 
 [[package]]
 name = "kestrel-sovereign"
-version = "0.66.9"
+version = "0.66.16"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -1787,9 +1787,9 @@ dependencies = [
     { name = "urllib3" },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/ba/04d2bfe492a7974cd522ddfdfd6bc47f62b5966b794e36d4532b86ccdea8/kestrel_sovereign-0.66.9.tar.gz", hash = "sha256:15b9bd8a0b923873b7daea183fc54542388933651f438bda6021199673127b4f", size = 7250896, upload-time = "2026-11-21T17:46:18.695Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/8a/9cb8996f83cc1b77e96d7770517c97b82a6d09b8ed82840252ee7393f5e0/kestrel_sovereign-0.66.16.tar.gz", hash = "sha256:130e2279183410ec3576a7d15353b2407c29f1e9c56e1afb770ded9399e0f8bd", size = 7482853, upload-time = "2026-12-03T23:36:54.241Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fb/cf/8ca476b8ef3b4827d181951bc5b4df29f10e428e150c95ce64b86d63c465/kestrel_sovereign-0.66.9-py3-none-any.whl", hash = "sha256:20fa59787c8fe5c21e5388fd750e005697228bc5d9372119dbffb1de0f9af11d", size = 7801328, upload-time = "2026-11-21T17:46:16.105Z" },
+    { url = "https://files.pythonhosted.org/packages/48/88/7717bcf8b2a6c956971eac89ebbb2b62e64ad83f9aab3aab50af05b8e2aa/kestrel_sovereign-0.66.16-py3-none-any.whl", hash = "sha256:0d528a1c9c7f3660f24d0bfe74672a0f7f834a7feac503543a4565e95e2b7f4d", size = 8067433, upload-time = "2026-12-03T23:36:51.998Z" },
 ]
 
 [[package]]

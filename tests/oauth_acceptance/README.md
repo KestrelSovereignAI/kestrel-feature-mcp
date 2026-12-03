@@ -113,10 +113,10 @@ With MCP SDK 2.3.0 on 2026-10-25:
   separate measurements.
 - Linear advertises CIMD, but its `/mcp` and `/mcp/readonly` challenges request
   `read write`. SDK 2.3.0 replaces the selected `read` scope with that challenge.
-  The guard refuses before browser or token I/O. This is the client scope-policy
-  gap in [#3836](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3836),
-  not evidence of a vendor allowlist. Expanding the grant to get a green result
-  would invalidate the selected read-only experiment.
+  The guard refuses before browser or token I/O. When a valid request exceeds
+  the approved grant, the Console reports
+  `mcp_oauth_additional_scope_approval_required`. A malformed scope remains
+  an invalid request. See [#3836](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3836).
 - GitHub's metadata supports S256 but does not advertise CIMD. This CIMD-only
   profile reports that its own registered client is required. That is distinct
   from proving GitHub rejects self-hosted clients.

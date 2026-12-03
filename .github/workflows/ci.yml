@@ -319,4 +319,5 @@ jobs:
         run: |
           uv sync --locked --extra test --python ${{ env.PYTHON_VERSION }}
           uv run --no-sync pytest tests/ -v --tb=short -m "not docker and not docker_mcp and not apps_browser"
-        timeout-minutes: 10
+        # Pytest alone took 593 seconds with the expanded Workspace suite.
+        timeout-minutes: 15

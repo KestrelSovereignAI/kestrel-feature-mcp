@@ -13,6 +13,7 @@ from mcp.shared.auth import OAuthToken
 from pydantic import ValidationError
 
 from ._lifecycle import join_maintenance, run_cleanup_steps
+from .google_workspace import GOOGLE_TOKEN_ENDPOINT
 from .http_limits import IDENTITY_ACCEPT_ENCODING
 from .oauth_grants import OAuthGrantRejected, OAuthGrantTokens
 from .oauth_http import BudgetedTransport, OriginPinnedTransport, stateless_oauth_cookies
@@ -27,7 +28,7 @@ class OAuthRefresher:
     This object remains owned until its original transport closes.
     """
 
-    def __init__(self, store, budgets, *, close_seconds, remaining_seconds=None):
+    def __init__(self, store, budgets, *, close_seconds, remaining_seconds=None, google=None):
         self.store, self.budgets = store, dict(budgets)
         self._started = False
         self._transport = None
@@ -37,6 +38,7 @@ class OAuthRefresher:
         self._owner = None
         self._retiring = False
         self._remaining_seconds = remaining_seconds
+        self._google = google
 
     async def run(self, snapshot, check):
         if self._started or self._retiring:
@@ -57,7 +59,7 @@ class OAuthRefresher:
             raise GrantRejected('This grant requires new authorization; it has no refresh token')
         selected = GrantSelection(binding.server_url, binding.resource, binding.issuer,
             binding.protected_metadata, binding.authorization_metadata, binding.client_id,
-            binding.redirect_uri, tokens.scopes)
+            binding.redirect_uri, tokens.scopes, self._google)
 
         async def begin_exchange():
             check()
@@ -86,17 +88,27 @@ class OAuthRefresher:
                 raise
 
         async def rejected(code, definite):
-            if self._remaining_seconds is None:
+            if self._remaining_seconds is None and self._google is None:
                 check()
                 await self.store.reject_refresh(self._claim)
             elif definite:
                 disposition = self.store.reject_refresh if code == 'invalid_grant' else self.store.abandon_refresh
-                await self._join_custody(partial(disposition, self._claim))
+                if self._remaining_seconds is None:
+                    check()
+                    await disposition(self._claim)
+                else:
+                    await self._join_custody(partial(disposition, self._claim))
             check()
 
         policy = RefreshPolicy(selected, on_exchange=begin_exchange, on_rejection=rejected,
             response_max_bytes=self.budgets['response_max_bytes'])
         origins = {_origin(binding.server_url, allow_query=True), _origin(binding.issuer)}
+        client_auth = {'token_endpoint_auth_method': 'none'}
+        resource = {'resource': binding.resource}
+        if self._google is not None:
+            origins.add(_origin(GOOGLE_TOKEN_ENDPOINT))
+            client_auth = self._google.token_auth_parameters()
+            resource = {}
         self._transport = BudgetedTransport(OriginPinnedTransport(lambda: origins),
             self.budgets['response_max_bytes'], self.budgets['network_seconds'])
         saved = {'access_token': tokens.access_token, 'refresh_token': tokens.refresh_token,
@@ -105,7 +117,7 @@ class OAuthRefresher:
         # No constructor token_endpoint: Authlib cannot silently refresh while
         # performing discovery or a resource request. Its public hooks inspect
         # the fully formed native request, after public-client authentication.
-        async with AsyncOAuth2Client(client_id=binding.client_id, token_endpoint_auth_method='none',
+        async with AsyncOAuth2Client(client_id=binding.client_id, **client_auth,
                 token=saved, transport=self._transport, follow_redirects=False, trust_env=False,
                 cookies=stateless_oauth_cookies(),
                 timeout=self.budgets['network_seconds'], headers={'Accept-Encoding': IDENTITY_ACCEPT_ENCODING},
@@ -116,11 +128,12 @@ class OAuthRefresher:
                 check()
             try:
                 refreshed = await client.refresh_token(policy.token_endpoint,
-                    refresh_token=tokens.refresh_token, scope=saved['scope'], resource=binding.resource)
+                    refresh_token=tokens.refresh_token, scope=saved['scope'], **resource)
                 receipt = OAuthToken.model_validate(refreshed)
                 granted = tokens.scopes if receipt.scope is None else frozenset(receipt.scope.split())
                 if (not granted or not granted <= tokens.scopes
-                        or (receipt.expires_in is not None and receipt.expires_in < 0)):
+                        or (receipt.expires_in is not None and receipt.expires_in < 0)
+                        or (self._google is not None and not receipt.expires_in)):
                     raise GrantRejected('OAuth refresh changed its original approved grant')
                 expiry = None if receipt.expires_in is None else time.time() + receipt.expires_in
                 fresh = OAuthGrantTokens(receipt.access_token, receipt.refresh_token, expiry, granted)

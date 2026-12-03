@@ -166,18 +166,38 @@ async def test_public_discovery_uses_published_oauth_metadata_without_calling_to
     assert b.peer.resource.witness == ['owned-effect']
 
 
-@pytest.mark.parametrize('hint,approved', [
-    ('"read write"', ['read']), ('"read\twrite"', ['read', 'write']), ('read write', ['read', 'write'])])
-async def test_public_discovery_refuses_out_of_scope_or_malformed_scope_hints(oauth_runtime, hint, approved):
+@pytest.mark.parametrize('hint,approved,status,code', [
+    ('"read write"', ['read'], 409, 'mcp_oauth_additional_scope_approval_required'),
+    ('"read\twrite"', ['read', 'write'], 400, 'invalid_mcp_oauth_request'),
+    ('"read  write"', ['read', 'write'], 400, 'invalid_mcp_oauth_request'),
+    ('read write', ['read', 'write'], 400, 'invalid_mcp_oauth_request'),
+])
+async def test_public_discovery_refuses_out_of_scope_or_malformed_scope_hints(
+        oauth_runtime, hint, approved, status, code):
     b = oauth_runtime
     b.peer.resource.settings['oauth'].update(public_discovery=True,
         public_discovery_result={'versions': [LATEST_MODERN_VERSION], 'challenge': f'Bearer scope={hint}'})
     result = await b.client.post('/api/mcp/oauth/authorizations', json={
         'server_url': b.peer.selection.server_url, 'scopes': approved})
-    assert result.status_code == 400
+    assert result.status_code == status
+    assert result.json() == {'error': {'code': code}}
     assert not await b.host.database.fetch_all('SELECT * FROM mcp_oauth_credential_slots')
     assert ('GET', '/authorize') not in b.peer.requests and ('POST', '/token') not in b.peer.requests
     assert b.peer.resource.witness == []
+    assert not b.runtime.has_owners
+
+
+async def test_native_sdk_401_scope_expansion_requires_new_approval(oauth_runtime):
+    b = oauth_runtime
+    b.peer.resource.settings['oauth']['challenge_scope'] = 'read write'
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 409
+    assert result.json() == {'error': {'code': 'mcp_oauth_additional_scope_approval_required'}}
+    assert not await b.host.database.fetch_all('SELECT * FROM mcp_oauth_credential_slots')
+    assert ('GET', '/authorize') not in b.peer.requests and ('POST', '/token') not in b.peer.requests
+    assert b.peer.resource.witness == []
+    assert not b.runtime.has_owners
 
 
 @pytest.mark.parametrize('metadata', [{'bearer_methods_supported': ['query']},
@@ -881,6 +901,37 @@ async def test_unsupported_native_host_cannot_enable_oauth_or_start_consent(
     assert b.feature._oauth_host is b.feature._oauth_runtime is None
     assert not b.peer.requests and not b.peer.resource.requests and not b.peer.resource.witness
     assert not b.feature._remote_connections
+
+
+async def test_core_without_scope_approval_contract_cannot_enable_oauth(
+    oauth_runtime, monkeypatch,
+):
+    from kestrel_feature_mcp import host_configuration
+
+    b = oauth_runtime
+    await b.feature.set_config({'oauth': {'enabled': False}})
+    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.15')
+    before = await b.feature.get_config()
+    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.16 or newer'):
+        await b.feature.set_config({'oauth': {'enabled': True}})
+    assert await b.feature.get_config() == before
+    assert b.feature._oauth_host is b.feature._oauth_runtime is None
+    assert not b.peer.requests and not b.peer.resource.requests
+
+
+async def test_unsupported_core_cannot_restore_an_enabled_oauth_host(oauth_runtime, monkeypatch):
+    from kestrel_feature_mcp import host_configuration
+
+    b = oauth_runtime
+    configuration = await b.feature.get_config()
+    assert configuration['oauth']['enabled']
+    await b.feature._close_oauth()
+    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.15')
+    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.16 or newer'):
+        await b.feature.initialize()
+    assert await b.feature.get_config() == configuration
+    assert b.feature._oauth_host is b.feature._oauth_runtime is b.feature._oauth_maintenance is None
+    assert not b.runtime.has_owners and not b.peer.requests and not b.peer.resource.requests
 
 
 async def test_native_host_reinitialization_requires_the_outcome_contract(oauth_runtime):

@@ -81,6 +81,8 @@ class IntentTokenStorage:
                 or (tokens.expires_in is not None
                     and (type(tokens.expires_in) is not int or tokens.expires_in < 0))):
             raise GrantRejected('OAuth token receipt changed its original approved grant')
+        if self.policy.google is not None and (not tokens.refresh_token or not tokens.expires_in):
+            raise GrantRejected('Google did not issue a refreshable offline grant')
         expires_at = None if tokens.expires_in is None else time.time() + tokens.expires_in
         receipt = OAuthGrantTokens(tokens.access_token, tokens.refresh_token, expires_at, granted)
         self.check()
@@ -174,11 +176,11 @@ class AuthorizationOperation:
         from mcp.shared.auth import OAuthToken
         from pydantic import ValidationError
 
-        # Discovery is public, so the MCP SDK has no challenge to handle.
-        # Use the same validated metadata, redirect and custody policy for
-        # this explicit OAuth request, without sending a tools/call.
+        google = self.policy.google
+        client_auth = ({'token_endpoint_auth_method': 'none'} if google is None
+                       else google.token_auth_parameters())
         async with AsyncOAuth2Client(client_id=self.identity.client_id,
-                redirect_uri=self.identity.redirect_uri, token_endpoint_auth_method='none',
+                redirect_uri=self.identity.redirect_uri, **client_auth,
                 code_challenge_method='S256', **http_options,
                 event_hooks={'request': [self.policy.request], 'response': [self.policy.response]}) as client:
             await self._find_metadata(client, self.policy.resource_metadata_urls)
@@ -186,16 +188,19 @@ class AuthorizationOperation:
             authorization_endpoint, token_endpoint, scope = self.policy.metadata_consent(grant_types)
             client.scope = scope
             verifier = generate_token(64)
+            resource = {'resource': self.policy.selection.resource} if google is None else {}
             options = {'prompt': 'consent'} if 'offline_access' in scope.split() else {}
+            if google is not None:
+                options = {'access_type': 'offline', 'prompt': 'consent'}
             url, state = client.create_authorization_url(authorization_endpoint,
-                code_verifier=verifier, resource=self.policy.selection.resource, **options)
+                code_verifier=verifier, **resource, **options)
             await self._redirect(url)
             callback = await self._receive_callback()
             if (not callback.code or not callback.state or not callback.state.isascii()
                     or not compare_digest(callback.state, state)):
                 raise GrantRejected('The OAuth callback does not match the original consent')
             token = await client.fetch_token(token_endpoint, grant_type='authorization_code',
-                code=callback.code, code_verifier=verifier, resource=self.policy.selection.resource)
+                code=callback.code, code_verifier=verifier, **resource)
             try:
                 receipt = OAuthToken.model_validate(token)
             except ValidationError:
@@ -213,30 +218,35 @@ class AuthorizationOperation:
 
         from .oauth_policy import _origin
         self._check()
-        origin = _origin(self.identity.client_id)
-        self._identity_transport = BudgetedTransport(OriginPinnedTransport(lambda: {origin}),
-            self.budgets['response_max_bytes'], self.budgets['network_seconds'])
-        document = await fetch_client_document(self.identity, self.budgets['client_document'],
-            transport=self._identity_transport, timeout=self.budgets['network_seconds'])
-        self._check()
-        metadata = OAuthClientMetadata(**{key: value for key, value in document.items() if key != 'client_id'})
-        provider = OAuthClientProvider(server_url=self.server_url, client_metadata=metadata,
-            storage=self.storage, redirect_handler=self._redirect,
-            callback_handler=self._receive_callback, client_metadata_url=self.identity.client_id)
+        metadata = auth = None
+        if self.policy.google is None:
+            origin = _origin(self.identity.client_id)
+            self._identity_transport = BudgetedTransport(OriginPinnedTransport(lambda: {origin}),
+                self.budgets['response_max_bytes'], self.budgets['network_seconds'])
+            document = await fetch_client_document(self.identity, self.budgets['client_document'],
+                transport=self._identity_transport, timeout=self.budgets['network_seconds'])
+            self._check()
+            metadata = OAuthClientMetadata(**{key: value for key, value in document.items() if key != 'client_id'})
+            provider = OAuthClientProvider(server_url=self.server_url, client_metadata=metadata,
+                storage=self.storage, redirect_handler=self._redirect,
+                callback_handler=self._receive_callback, client_metadata_url=self.identity.client_id)
+            auth = GuardedAuth(provider, self.policy)
         self._transport = BudgetedTransport(OriginPinnedTransport(lambda: self.policy.approved_origins),
             self.budgets['response_max_bytes'], self.budgets['network_seconds'])
         http_options = {'transport': self._transport, 'headers': {'Accept-Encoding': IDENTITY_ACCEPT_ENCODING},
             'trust_env': False, 'follow_redirects': False, 'timeout': self.budgets['network_seconds'],
             'cookies': stateless_oauth_cookies()}
-        async with httpx2.AsyncClient(auth=GuardedAuth(provider, self.policy), **http_options) as client:
+        discovery_hooks = {} if auth is not None else {'request': [self.policy.request],
+                                                       'response': [self.policy.response]}
+        async with httpx2.AsyncClient(auth=auth, event_hooks=discovery_hooks, **http_options) as client:
             async with client.stream('POST', self.server_url, content=DISCOVERY_PROBE_BODY,
                                      headers=DISCOVERY_PROBE_HEADERS) as response:
                 # Acquisition ends at headers. A later connection performs
                 # its own native MCP negotiation and tool discovery.
-                if response.status_code in {401, 403}:
+                if auth is not None and response.status_code in {401, 403}:
                     raise ResourceGrantRejected('The resource rejected the completed OAuth authorization')
-            if self.policy.public_discovery:
-                await self._acquire_from_metadata(metadata.grant_types, http_options)
+            if metadata is None or self.policy.public_discovery:
+                await self._acquire_from_metadata(None if metadata is None else metadata.grant_types, http_options)
         self._check()
         if self.storage.snapshot is None:
             raise GrantRejected('The native OAuth exchange did not commit a grant')

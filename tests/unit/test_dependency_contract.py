@@ -6,6 +6,8 @@ import tomllib
 from packaging.requirements import Requirement
 from packaging.version import Version
 
+from kestrel_feature_mcp.host_configuration import MCP_OAUTH_CORE_MINIMUM
+
 
 ROOT = Path(__file__).parents[2]
 
@@ -36,8 +38,8 @@ def test_host_tests_require_native_apps_oauth_and_unconfirmed_outcomes():
     (core,) = [Requirement(raw) for raw in project["optional-dependencies"]["test"]
                if Requirement(raw).name == "kestrel-sovereign"]
     floor = max(Version(spec.version) for spec in core.specifier if spec.operator == '>=')
-    assert floor >= Version('0.64.6')
-    assert not core.specifier.contains('0.64.5')
+    assert floor == MCP_OAUTH_CORE_MINIMUM
+    assert not core.specifier.contains('0.66.15')
     assert core.specifier.contains(str(floor))
     packages = {item["name"]: item for item in tomllib.loads(
         (ROOT / "uv.lock").read_text())["package"]}

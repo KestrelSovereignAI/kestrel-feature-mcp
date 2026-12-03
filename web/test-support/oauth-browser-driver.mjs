@@ -62,6 +62,19 @@ try {
         await scopes.fill('read');
     }
     await page.getByRole('button', { name: 'Authorize connector', exact: true }).click();
+    if (configuration.mode === 'scope-approval') {
+        await expect(page.getByRole('status')).toHaveText(
+            'This connector requested more access. Check its documentation for the required scopes, then start a new authorization.');
+        expect(new URL(page.url()).origin).toBe(origin);
+        expect(requests.filter(request => request.method === 'POST' && new URL(request.url).pathname.endsWith('/authorizations')))
+            .toHaveLength(1);
+        expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('kestrel.mcp-oauth.')))).toEqual([]);
+        expect(errors).toEqual([]);
+        process.stdout.write(JSON.stringify({ additional_approval_visible: true, consent_not_started: true }) + '\n');
+        input.close();
+        await browser.close();
+        process.exit(0);
+    }
     await page.waitForURL(url => url.origin === origin && url.pathname === '/oauth/mcp/callback');
     if (configuration.mode === 'hosted-consent') {
         await expect(page.locator('#oauth-status')).toContainText('Authorization response received.');

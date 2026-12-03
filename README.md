@@ -143,10 +143,11 @@ Enable the feature's OAuth settings before opening **MCP connectors**:
 Enter the HTTPS MCP server URL and the requested scopes, then choose
 **Authorize connector**. Consent opens in the same tab. Return to Console and
 choose **Connect** after authorization completes. This profile uses a public
-Client ID Metadata Document, PKCE S256 and issuer-bound responses; it requires
-the provider to accept that client identity. Providers requiring a registered
-client or a different profile are refused. Three-vendor acceptance remains an
-explicit release gate, not a claim established by synthetic integration tests.
+Client ID Metadata Document, PKCE S256 and issuer-bound responses. Google
+Workspace uses the registered-client setup below. The registered-client
+profile supports the five Google Workspace endpoints listed there. Other
+providers require CIMD for this profile. Track live vendor acceptance in
+[#3679](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3679).
 
 Kestrel starts discovery with the native `server/discover` request over
 Streamable HTTP. When discovery returns an OAuth challenge, the MCP SDK
@@ -187,6 +188,99 @@ pass through Core's permission, approval, policy and audit boundary.
 Apps, OAuth and operator input share one feature configuration generation. Omitted settings are
 preserved, all enabled domains are validated before replacement, and existing
 connections or pending authorizations must be retired before changing settings.
+
+### Google Workspace connectors
+
+Use the [supported Core release](#runtime-requirements) with `registered_clients`
+in the MCP OAuth host policy. In Google Auth Platform, create one web OAuth client
+marked **Use this client for an AI-powered agent**. Register the exact
+`https://<console-host>/oauth/mcp/callback` URI. Enable each selected Workspace
+API and its corresponding MCP service in that project.
+[Google Workspace setup](https://developers.google.com/workspace/guides/configure-mcp-servers/)
+
+For a single-account installation, create the Google Cloud project and client in
+**Personal mode** using that account. Google exempts Personal mode from the
+seven-day Testing limit. An existing External project requires a separate
+Personal mode project and a new client. After the new client is ready, use
+**Disconnect locally** for each old grant, then authorize each connector for the
+new client. [Google Auth Platform audience settings](https://support.google.com/cloud/answer/15549945)
+
+For a loopback-bound Console, use the exact `http://localhost:<port>` for
+`KESTREL_MCP_OAUTH_CONSOLE_ORIGIN` and set `"loopback_registered_only": true`
+in the host policy. Register the matching localhost callback with Google.
+[Google redirect rules](https://developers.google.com/identity/protocols/oauth2/web-server#uri-validation)
+
+Set `KESTREL_MCP_GOOGLE_CLIENT_SECRET_FILE` to a secret file readable by the
+Console process only. Use mode 0600 on a regular file. Copy the client secret
+value from Google into the file as plain text on one line. For a downloaded
+client JSON document, use just the `client_secret` value. Put the client ID and
+selected URLs in the existing `KESTREL_MCP_OAUTH_POLICY` JSON. This example
+enables the shared registration for all five services. The secret is supplied
+only to Google's token endpoint.
+
+```json
+{
+  "registered_clients": [{
+    "client_id": "<registered ID>.apps.googleusercontent.com",
+    "issuer": "https://accounts.google.com",
+    "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+    "server_urls": [
+      "https://gmailmcp.googleapis.com/mcp/v1",
+      "https://drivemcp.googleapis.com/mcp/v1",
+      "https://docsmcp.googleapis.com/mcp/v1",
+      "https://slidesmcp.googleapis.com/mcp/v1",
+      "https://sheetsmcp.googleapis.com/mcp/v1"
+    ],
+    "resource_parameter": false
+  }]
+}
+```
+
+Select a connector URL with a documented read scope in **MCP connectors** or in
+`oauth.connector_presets`. The scope prefix is `https://www.googleapis.com/auth/`.
+
+| Service | Scope for a first read | Tool |
+| --- | --- | --- |
+| Gmail | `gmail.labels.readonly` | `list_labels` |
+| Drive | `drive.readonly` | `search_files` |
+| Docs | `drive.readonly` | `read_doc` |
+| Slides | `presentations.readonly` | Read a presentation by ID |
+| Sheets | `spreadsheets.readonly` | `get_spreadsheet` |
+
+Kestrel requests offline access during explicit consent and stores the refresh
+token with the existing encrypted agent grant for that connector. Keep the same
+agent data key, database, client registration, and Console origin across a
+restart. The client secret file must remain readable for Connect and refresh.
+The original operator can select **Connect** to restore the grant and
+refresh an expired access token. Google can require consent again after a grant
+is revoked or expires. Removing the shared app from your Google account can
+revoke all five grants.
+
+Use Gmail's `gmail.metadata` scope on its own for metadata-only reads. Choose
+`gmail.readonly` for search or message contents.
+[Gmail MCP label scopes](https://developers.google.com/workspace/gmail/api/reference/mcp/tools_list/list_labels) ·
+[Gmail search scope requirements](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list)
+
+If the registration or secret becomes unavailable, the saved grant remains
+authorized and Connect reports the configuration problem. Restore the original
+registration and a valid secret for that client before retrying Connect. If
+the Connections panel reports an interrupted refresh, use its reauthorization
+flow to replace the grant.
+
+Drive's metadata-only grant succeeded for `get_file_metadata` in the live test.
+Google rejected `search_files` under that grant. The broader read-only scope
+allows search and reading file contents.
+[Google Drive scope reference](https://developers.google.com/workspace/drive/api/guides/api-specific-auth#drive-api-scopes)
+
+Google Docs documents `drive.readonly` for `read_doc`. In the live test a
+grant limited to `documents.readonly` refreshed successfully, then Google
+reported that the owned test document was unavailable. Choose `drive.readonly`
+on the Docs connector for the first read. This consent grants Drive-wide read
+access and is issued separately for the Docs endpoint.
+[Google Docs read tool reference](https://developers.google.com/workspace/docs/api/reference/mcp/tools_list/read_doc)
+
+Verify live consent, read-only tool calls and refresh after restart before
+marking Google Workspace acceptance complete in the epic.
 
 ## Calling tools
 
@@ -257,6 +351,9 @@ When an MCP server allows public discovery, **Authorize connector** uses the
 server's published OAuth metadata to start consent. Without a scope hint from
 the server, consent requests the scopes you selected.
 The connector can be authorized before agent tools are mounted or called.
+If the provider requests additional scopes, the Console closes that
+authorization attempt. Check the connector's documentation for the required
+scopes before starting a new approval.
 
 Registry HTTPS requests use the SDK's canonical URL policy and pinned transport,
 with native TLS verification, no redirects and no proxy-environment routing.
@@ -327,7 +424,7 @@ dispatch, refresh, dormant restart and local disconnect. They establish neither
 real-vendor compatibility nor the remaining full permission acceptance gate.
 
 ```bash
-uv pip install -e ".[test]"
+uv sync --locked --extra test
 uv run pytest
 ```
 
@@ -629,9 +726,8 @@ An unfinished close retains its original owner and is retried before re-enable.
 Version 0.8.0 introduced the native components described below; 0.9.0 added
 completed post-tool policy, 0.10.0 added private initial result associations,
 and 0.10.1 added ownership through physical HTTP delivery.
-Version 0.22 uses Core 0.66.9 or newer and SDK 0.55.0 or newer for native
-Apps, OAuth and durable tool outcome contracts. `uv sync --locked --extra test`
-installs the same host profile and runtime dependencies from the public package index.
+Version 0.25 uses Core 0.66.16 or newer and SDK 0.55.0 or newer for native
+Apps, OAuth, Google Workspace and durable tool outcome contracts.
 Initial publication and result associations are detailed below.
 An unsupported host is refused before connecting or saving enablement.
 The host must declare `supports_durable_tool_effects` as exactly `True`.
