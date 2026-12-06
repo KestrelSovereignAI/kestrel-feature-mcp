@@ -44,11 +44,12 @@ async def acquisition(oauth_peers, owned_oauth_key, tmp_path):
         operation = AuthorizationOperation(handle, store, agent_did=store.agent_did,
             principal_id='native-wire-owner', connection_id='native-wire-connection',
             server_url=selected.server_url, scopes=selected.scopes, identity=identity,
-            budgets={'client_document': expected, 'network_seconds': 2, 'response_max_bytes': 65536},
+            budgets={'client_document': expected, 'network_seconds': 2, 'response_max_bytes': 65536,
+                'supports_dynamic_registration': oauth_peers.options.get('dynamic_registration', False)},
             check=lambda: checks.append('begin-current'), expected=None,
             acknowledge_unknown=False, close_seconds=2)
         cleanup.push_async_callback(operation.retire)
-        yield SimpleNamespace(operation=operation, store=store, path=path, checks=checks)
+        yield SimpleNamespace(operation=operation, store=store, path=path, checks=checks, close=cleanup.aclose)
 
 
 async def approve(peer, started):

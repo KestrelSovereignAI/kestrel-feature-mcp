@@ -337,10 +337,24 @@ async def test_pending_catalog_search_cannot_return_withdrawn_host_presets(oauth
     assert fresh.json()['connectors'] == [replacement]
 
 
-async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_consent(oauth_runtime, monkeypatch):
+@pytest.mark.parametrize('profile', ['cimd', 'registered', 'public-discovery-registration'])
+async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_consent(
+        oauth_runtime, monkeypatch, profile):
     b = oauth_runtime
+    dynamic_registration = profile != 'cimd'
+    b.peer.options['dynamic_registration'] = True
+    if dynamic_registration:
+        b.peer.options['no_cimd'] = True
+        b.peer.resource.settings['oauth'].update(challenge_scope=None, metadata_scopes=None)
+    if profile == 'public-discovery-registration':
+        b.peer.resource.settings['oauth'].update(public_discovery=True,
+            public_discovery_result={'versions': [LATEST_MODERN_VERSION]})
     name = await authorize(b)
     await connect(b, name)
+    binding = (await b.runtime._credentials[name].store.read_tokens(b.runtime._credentials[name].snapshot)).binding
+    identity = b.app.state.mcp_oauth_policy.client_id
+    assert binding.registered_with == (identity if dynamic_registration else None)
+    assert (binding.client_id != identity) is dynamic_registration
     await b.host.close()
     before = list(b.peer.resource.requests), list(b.peer.requests)
     forbidden_attempts = []
@@ -360,10 +374,71 @@ async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_
     assert (b.peer.resource.requests, b.peer.requests) == before
     assert forbidden_attempts == []
     await connect(b, name, refresh=True)
+    assert b.peer.requests.count(('POST', '/register')) == int(dynamic_registration)
     assert b.peer.requests.count(('GET', '/authorize')) == 1
     assert b.peer.requests.count(('POST', '/token')) == 2
     result = await b.client.post('/api/owned-credential-call')
     assert result.status_code == 200 and b.peer.resource.witness == ['owned-effect'], result.text
+
+
+@pytest.mark.parametrize('changed, omitted', [
+    ({'redirect_uris': ['https://other.example/callback']}, ()),
+    ({'token_endpoint_auth_method': 'client_secret_post', 'client_secret': 'owned-secret'}, ()),
+    ({'scope': 'read write'}, ()),
+    ({}, ('grant_types',)),
+    ({}, ('token_endpoint_auth_method',)),
+    ({'response_types': ['token']}, ()),
+    ({'application_type': 'native'}, ()),
+])
+async def test_dynamic_registration_refuses_changed_client_receipt_before_consent(oauth_runtime, changed, omitted):
+    b = oauth_runtime
+    b.peer.options.update(dynamic_registration=True, no_cimd=True,
+        registration_receipt_fields=changed, omitted_registration_fields=omitted)
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 400
+    assert 'authorization_url' not in result.json()
+    assert b.peer.requests.count(('POST', '/register')) == 1
+    assert not any(path in {'/authorize', '/token'} for _, path in b.peer.requests)
+    assert not (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+
+
+async def test_active_grant_refuses_replacement_before_dynamic_registration(oauth_runtime):
+    b = oauth_runtime
+    name = await authorize(b)
+    before = list(b.peer.requests)
+    b.peer.options.update(dynamic_registration=True, no_cimd=True)
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 400 and 'authorization_url' not in result.json()
+    assert ('POST', '/register') not in b.peer.requests[len(before):]
+    rows = (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+    assert [(row['connection_id'], row['state']) for row in rows] == [(name, 'authorized')]
+
+
+@pytest.mark.parametrize('challenge, published', [('read write', None), (None, ['read', 'write'])])
+async def test_dynamic_registration_refuses_excess_scope_before_registration(oauth_runtime, challenge, published):
+    b = oauth_runtime
+    b.peer.options.update(dynamic_registration=True, no_cimd=True)
+    b.peer.resource.settings['oauth'].update(challenge_scope=challenge, metadata_scopes=published)
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 409
+    assert result.json()['error']['code'] == 'mcp_oauth_additional_scope_approval_required'
+    assert not any(path in {'/register', '/authorize', '/token'} for _, path in b.peer.requests)
+
+
+@pytest.mark.parametrize('endpoint', ['resource-origin', 'query'])
+async def test_dynamic_registration_refuses_unverified_endpoint_before_network_io(oauth_runtime, endpoint):
+    b = oauth_runtime
+    bad_url = (b.peer.selection.server_url + '/register' if endpoint == 'resource-origin'
+               else b.peer.selection.issuer + '/register?selector=other')
+    b.peer.options.update(dynamic_registration=True, no_cimd=True, issuer_profile={'registration_endpoint': bad_url})
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 400 and 'authorization_url' not in result.json()
+    assert not any(path in {'/register', '/authorize', '/token'} for _, path in b.peer.requests)
+    assert not any(scope['path'].endswith('/register') for scope, _ in b.peer.resource.requests)
 
 
 async def test_local_disconnect_deletes_tokens_and_enablement_without_remote_revocation_claim(oauth_runtime):
@@ -416,10 +491,13 @@ async def test_invalid_oauth_settings_cannot_retire_a_current_original_host(oaut
     assert b.feature._oauth_host is original and not original.retired
 
 
+@pytest.mark.parametrize('dynamic_registration', [False, True], ids=['cimd', 'registered'])
 async def test_changed_native_client_identity_requires_consent_before_any_restored_credential_use(
-    oauth_runtime, monkeypatch,
+    oauth_runtime, monkeypatch, dynamic_registration,
 ):
     b = oauth_runtime
+    if dynamic_registration:
+        b.peer.options.update(dynamic_registration=True, no_cimd=True)
     name = await authorize(b)
     await connect(b, name)
     await b.agent._unregister_feature_runtime(b.feature, unload=False)
@@ -903,16 +981,16 @@ async def test_unsupported_native_host_cannot_enable_oauth_or_start_consent(
     assert not b.feature._remote_connections
 
 
-async def test_core_without_scope_approval_contract_cannot_enable_oauth(
+async def test_core_without_dynamic_registration_contract_cannot_enable_oauth(
     oauth_runtime, monkeypatch,
 ):
     from kestrel_feature_mcp import host_configuration
 
     b = oauth_runtime
     await b.feature.set_config({'oauth': {'enabled': False}})
-    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.15')
+    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.17')
     before = await b.feature.get_config()
-    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.16 or newer'):
+    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.18 or newer'):
         await b.feature.set_config({'oauth': {'enabled': True}})
     assert await b.feature.get_config() == before
     assert b.feature._oauth_host is b.feature._oauth_runtime is None
@@ -926,8 +1004,8 @@ async def test_unsupported_core_cannot_restore_an_enabled_oauth_host(oauth_runti
     configuration = await b.feature.get_config()
     assert configuration['oauth']['enabled']
     await b.feature._close_oauth()
-    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.15')
-    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.16 or newer'):
+    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.17')
+    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.18 or newer'):
         await b.feature.initialize()
     assert await b.feature.get_config() == configuration
     assert b.feature._oauth_host is b.feature._oauth_runtime is b.feature._oauth_maintenance is None

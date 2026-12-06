@@ -143,17 +143,20 @@ Enable the feature's OAuth settings before opening **MCP connectors**:
 Enter the HTTPS MCP server URL and the requested scopes, then choose
 **Authorize connector**. Consent opens in the same tab. Return to Console and
 choose **Connect** after authorization completes. This profile uses a public
-Client ID Metadata Document, PKCE S256 and issuer-bound responses. Google
-Workspace uses the registered-client setup below. The registered-client
-profile supports the five Google Workspace endpoints listed there. Other
-providers require CIMD for this profile. Track live vendor acceptance in
+Client ID Metadata Document (CIMD), PKCE S256 and issuer-bound responses.
+On hosts that support dynamic registration, Kestrel uses the issuer's
+advertised registration endpoint when CIMD is unavailable. Kestrel saves the
+issued public client ID with the grant and reuses it on refresh. Google
+Workspace uses the registered-client setup below. Track live vendor acceptance in
 [#3679](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3679).
 
 Kestrel starts discovery with the native `server/discover` request over
 Streamable HTTP. When discovery returns an OAuth challenge, the MCP SDK
-discovers the provider metadata and exchanges the authorization code. When
-discovery is public, Kestrel reads the published OAuth metadata and Authlib
-exchanges the code. For connectors using the value-free `?login` selector,
+discovers the provider metadata and handles CIMD consent. For dynamic
+registration, Kestrel sends the SDK-built request and validates the
+SDK-parsed receipt. Authlib exchanges the authorization code for dynamic
+registration and for public discovery.
+For connectors using the value-free `?login` selector,
 Kestrel preserves the exact resource identifier and the advertised metadata URL.
 Authlib also performs explicit, single-attempt refresh.
 Tokens are encrypted with the SDK's agent key. Provision the normal
@@ -726,8 +729,9 @@ An unfinished close retains its original owner and is retried before re-enable.
 Version 0.8.0 introduced the native components described below; 0.9.0 added
 completed post-tool policy, 0.10.0 added private initial result associations,
 and 0.10.1 added ownership through physical HTTP delivery.
-Version 0.25 uses Core 0.66.16 or newer and SDK 0.55.0 or newer for native
-Apps, OAuth, Google Workspace and durable tool outcome contracts.
+Version 0.26 uses Core 0.66.18 or newer and SDK 0.55.0 or newer for native
+Apps, OAuth dynamic registration, Google Workspace and durable tool outcome
+contracts.
 Initial publication and result associations are detailed below.
 An unsupported host is refused before connecting or saving enablement.
 The host must declare `supports_durable_tool_effects` as exactly `True`.

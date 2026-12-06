@@ -59,7 +59,7 @@ class OAuthRefresher:
             raise GrantRejected('This grant requires new authorization; it has no refresh token')
         selected = GrantSelection(binding.server_url, binding.resource, binding.issuer,
             binding.protected_metadata, binding.authorization_metadata, binding.client_id,
-            binding.redirect_uri, tokens.scopes, self._google)
+            binding.redirect_uri, tokens.scopes, self._google, registered_with=binding.registered_with)
 
         async def begin_exchange():
             check()

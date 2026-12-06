@@ -101,6 +101,7 @@ class OAuthGrantBinding:
     scopes: frozenset[str]
     protected_metadata: str
     authorization_metadata: str
+    registered_with: str | None = None
 
     def __post_init__(self):
         require_owner_did(self.agent_did)
@@ -110,6 +111,8 @@ class OAuthGrantBinding:
             _https(getattr(self, name))
         if urlsplit(self.issuer).query:
             raise OAuthGrantRejected("OAuth issuer must not contain a query")
+        if self.registered_with is not None:
+            _https(self.registered_with)
         _scopes(self.scopes)
 
     @property
@@ -122,6 +125,8 @@ class OAuthGrantBinding:
 
     def canonical_json(self):
         fields = asdict(self)
+        if self.registered_with is None:
+            del fields['registered_with']
         fields['scopes'] = sorted(self.scopes)
         return _json(fields)
 
@@ -342,7 +347,8 @@ class OAuthGrantStore:
             value = json.loads(encoded)
         except json.JSONDecodeError:
             raise OAuthGrantRejected('OAuth binding metadata is invalid') from None
-        if (not isinstance(value, dict) or set(value) != set(OAuthGrantBinding.__dataclass_fields__)
+        if (not isinstance(value, dict)
+                or set(value) | {'registered_with'} != set(OAuthGrantBinding.__dataclass_fields__)
                 or not isinstance(value['scopes'], list)
                 or any(not isinstance(scope, str) for scope in value['scopes'])
                 or value['scopes'] != sorted(set(value['scopes']))):
@@ -502,18 +508,23 @@ class OAuthGrantStore:
             raise OAuthGrantChanged('OAuth grant changed before durable custody was acknowledged')
         return actual
 
-    async def begin_authorization(self, binding, *, expected=None, acknowledge_unknown=False):
-        self._require_top_level()
-        self._binding(binding)
+    @staticmethod
+    def require_authorization_admission(expected, *, acknowledge_unknown):
         if type(acknowledge_unknown) is not bool:
             raise OAuthGrantRejected('OAuth unknown-outcome acknowledgment must be explicit')
         if expected is not None:
             _record(expected, OAuthGrantSnapshot)
-            self._expected(expected, binding)
             if expected.state in {'active', 'refreshing'}:
                 raise OAuthGrantRejected('Disconnect the original OAuth grant before authorization')
             if expected.state == 'exchanging' and not acknowledge_unknown:
                 raise OAuthGrantRejected('OAuth exchange outcome is unknown; explicit acknowledgment is required')
+
+    async def begin_authorization(self, binding, *, expected=None, acknowledge_unknown=False):
+        self._require_top_level()
+        self._binding(binding)
+        self.require_authorization_admission(expected, acknowledge_unknown=acknowledge_unknown)
+        if expected is not None:
+            self._expected(expected, binding)
         secret = secrets.token_urlsafe(32)
         actual = await self._replace(binding, None, 'authorizing', expected, claim_secret=secret,
                                      new_generation=secrets.token_hex(32))

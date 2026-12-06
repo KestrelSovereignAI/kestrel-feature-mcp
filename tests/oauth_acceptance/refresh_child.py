@@ -39,8 +39,8 @@ def install_owned_tls(server_url, issuer, certificate):
 
 
 async def with_store(config, store, binding):
-    server_url = config['server_url']
-    install_owned_tls(server_url, config['issuer'], config['certificate'])
+    server_url = binding.server_url
+    install_owned_tls(server_url, binding.issuer, config['certificate'])
     metadata = await store.read(binding)
     snapshot = await store.read_tokens(metadata)
     assert snapshot is not None and snapshot.state == 'active'
@@ -87,9 +87,8 @@ async def with_store(config, store, binding):
 async def main(config):
     path = Path(config['grant_file'])
     assert path.is_relative_to(Path(config['owned_root']))
-    binding = OAuthGrantBinding('did:test:refresh-owner', 'fixture-operator', 'fixture-connection',
-        config['server_url'], config['resource'], config['issuer'], config['client_id'],
-        config['redirect_uri'], frozenset({'read'}), config['protected_metadata'], config['authorization_metadata'])
+    fields = config['binding']
+    binding = OAuthGrantBinding(**(fields | {'scopes': frozenset(fields['scopes'])}))
     database = SQLiteBackend(str(path))
     await database.connect()
     try:
