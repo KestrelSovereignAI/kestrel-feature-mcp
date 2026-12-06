@@ -729,8 +729,9 @@ An unfinished close retains its original owner and is retried before re-enable.
 Version 0.8.0 introduced the native components described below; 0.9.0 added
 completed post-tool policy, 0.10.0 added private initial result associations,
 and 0.10.1 added ownership through physical HTTP delivery.
-Version 0.25 uses Core 0.66.16 or newer and SDK 0.55.0 or newer for native
-Apps, OAuth, Google Workspace and durable tool outcome contracts.
+Version 0.26 uses Core 0.66.18 or newer and SDK 0.55.0 or newer for native
+Apps, OAuth dynamic registration, Google Workspace and durable tool outcome
+contracts.
 Initial publication and result associations are detailed below.
 An unsupported host is refused before connecting or saving enablement.
 The host must declare `supports_durable_tool_effects` as exactly `True`.
