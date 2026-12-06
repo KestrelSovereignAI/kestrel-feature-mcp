@@ -280,8 +280,7 @@ class OAuthRuntime:
                 and binding.client_id == registration['client_id'] and binding.resource == binding.server_url
                 and binding.scopes <= WORKSPACE_SCOPES[binding.server_url]
                 and [binding.redirect_uri] == document['redirect_uris'])
-        return ((binding.registered_with is None or identity.get('supports_dynamic_registration') is True)
-            and (binding.registered_with or binding.client_id) == document['client_id']
+        return ((binding.registered_with or binding.client_id) == document['client_id']
             and [binding.redirect_uri] == document['redirect_uris'])
 
     def _status(self, snapshot, identity):

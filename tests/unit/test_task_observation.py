@@ -55,12 +55,14 @@ async def start_task(b, *, clock=None, schema=None, operation_seconds=None, task
 
 
 @pytest.mark.parametrize('state', [
-    'original', 'reauthorized', 'refresh-ok', 'refresh-invalid-grant',
+    'original', 'reauthorized', 'refresh-ok', 'refresh-registered', 'refresh-invalid-grant',
     'refresh-client-error', 'refresh-unknown', 'contract-drift', 'resource-recovery',
     'refresh-foreground', 'refresh-budget', 'revoked-in-flight',
 ])
 async def test_restored_task_observation_uses_only_its_encrypted_original_grant(oauth_runtime, state):
     b = oauth_runtime
+    if state == 'refresh-registered':
+        b.peer.options.update(dynamic_registration=True, no_cimd=True)
     schema = {'type': 'object', 'properties': {'result': {'type': 'integer'}}, 'required': ['result']}
     network_seconds = b.app.state.mcp_oauth_policy.network_seconds
     name, original = await start_task(b, schema=schema if state == 'contract-drift' else None,
@@ -194,8 +196,9 @@ async def test_restored_task_observation_uses_only_its_encrypted_original_grant(
         assert b.runtime._credentials[name] is foreground
         assert set(b.feature._remote_connections) == {name}
         assert not runtime.has_observation_owners
-        refreshed = state in {'refresh-ok', 'refresh-foreground'}
+        refreshed = state in {'refresh-ok', 'refresh-foreground', 'refresh-registered'}
         assert b.peer.requests.count(('POST', '/token')) == exchanges + refreshed
+        assert b.peer.requests.count(('POST', '/register')) == (state == 'refresh-registered')
         if state == 'refresh-foreground':
             peer.return_ordinary = True
             response = await b.client.post('/api/owned-credential-call')

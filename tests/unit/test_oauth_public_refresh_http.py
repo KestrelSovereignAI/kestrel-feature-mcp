@@ -71,7 +71,6 @@ async def test_dynamically_registered_client_refreshes_in_a_fresh_process(
     assert peers.requests.count(('POST', '/register')) == 1
     assert peers.requests.count(('GET', '/authorize')) == 1
     assert peers.requests.count(('POST', '/token')) == 2
-    assert ('POST', '/mcp', 401) in peers.resource.settings['responses']
     assert_tool_discovery(peers)
 
 

@@ -410,10 +410,12 @@ async def test_dynamic_registration_refuses_excess_scope_before_registration(oau
     assert not any(path in {'/register', '/authorize', '/token'} for _, path in b.peer.requests)
 
 
-async def test_dynamic_registration_refuses_another_origin_before_network_io(oauth_runtime):
+@pytest.mark.parametrize('endpoint', ['resource-origin', 'query'])
+async def test_dynamic_registration_refuses_unverified_endpoint_before_network_io(oauth_runtime, endpoint):
     b = oauth_runtime
-    b.peer.options.update(dynamic_registration=True, no_cimd=True,
-        issuer_profile={'registration_endpoint': b.peer.selection.server_url + '/register'})
+    bad_url = (b.peer.selection.server_url + '/register' if endpoint == 'resource-origin'
+               else b.peer.selection.issuer + '/register?selector=other')
+    b.peer.options.update(dynamic_registration=True, no_cimd=True, issuer_profile={'registration_endpoint': bad_url})
     result = await b.client.post('/api/mcp/oauth/authorizations', json={
         'server_url': b.peer.selection.server_url, 'scopes': ['read']})
     assert result.status_code == 400 and 'authorization_url' not in result.json()
@@ -471,10 +473,13 @@ async def test_invalid_oauth_settings_cannot_retire_a_current_original_host(oaut
     assert b.feature._oauth_host is original and not original.retired
 
 
+@pytest.mark.parametrize('dynamic_registration', [False, True], ids=['cimd', 'registered'])
 async def test_changed_native_client_identity_requires_consent_before_any_restored_credential_use(
-    oauth_runtime, monkeypatch,
+    oauth_runtime, monkeypatch, dynamic_registration,
 ):
     b = oauth_runtime
+    if dynamic_registration:
+        b.peer.options.update(dynamic_registration=True, no_cimd=True)
     name = await authorize(b)
     await connect(b, name)
     await b.agent._unregister_feature_runtime(b.feature, unload=False)
