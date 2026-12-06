@@ -182,8 +182,10 @@ class AuthorizationOperation:
         raise GrantRejected('Published OAuth metadata was not found')
 
     async def _register_public_client(self, client, metadata, scope):
-        request = self.policy.registration_request(metadata, scope)
         self._check()
+        self.storage.store.require_authorization_admission(self.expected,
+            acknowledge_unknown=self.acknowledge_unknown)
+        request = self.policy.registration_request(metadata, scope)
         response = await client.send(request, auth=None, stream=True)
         try:
             if response.status_code not in {200, 201}:

@@ -381,14 +381,19 @@ async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_
     assert result.status_code == 200 and b.peer.resource.witness == ['owned-effect'], result.text
 
 
-@pytest.mark.parametrize('changed', [
-    {'redirect_uris': ['https://other.example/callback']},
-    {'token_endpoint_auth_method': 'client_secret_post', 'client_secret': 'owned-secret'},
-    {'scope': 'read write'},
+@pytest.mark.parametrize('changed, omitted', [
+    ({'redirect_uris': ['https://other.example/callback']}, ()),
+    ({'token_endpoint_auth_method': 'client_secret_post', 'client_secret': 'owned-secret'}, ()),
+    ({'scope': 'read write'}, ()),
+    ({}, ('grant_types',)),
+    ({}, ('token_endpoint_auth_method',)),
+    ({'response_types': ['token']}, ()),
+    ({'application_type': 'native'}, ()),
 ])
-async def test_dynamic_registration_refuses_changed_client_receipt_before_consent(oauth_runtime, changed):
+async def test_dynamic_registration_refuses_changed_client_receipt_before_consent(oauth_runtime, changed, omitted):
     b = oauth_runtime
-    b.peer.options.update(dynamic_registration=True, no_cimd=True, registration_receipt_fields=changed)
+    b.peer.options.update(dynamic_registration=True, no_cimd=True,
+        registration_receipt_fields=changed, omitted_registration_fields=omitted)
     result = await b.client.post('/api/mcp/oauth/authorizations', json={
         'server_url': b.peer.selection.server_url, 'scopes': ['read']})
     assert result.status_code == 400
@@ -396,6 +401,19 @@ async def test_dynamic_registration_refuses_changed_client_receipt_before_consen
     assert b.peer.requests.count(('POST', '/register')) == 1
     assert not any(path in {'/authorize', '/token'} for _, path in b.peer.requests)
     assert not (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+
+
+async def test_active_grant_refuses_replacement_before_dynamic_registration(oauth_runtime):
+    b = oauth_runtime
+    name = await authorize(b)
+    before = list(b.peer.requests)
+    b.peer.options.update(dynamic_registration=True, no_cimd=True)
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 400 and 'authorization_url' not in result.json()
+    assert ('POST', '/register') not in b.peer.requests[len(before):]
+    rows = (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+    assert [(row['connection_id'], row['state']) for row in rows] == [(name, 'authorized')]
 
 
 @pytest.mark.parametrize('challenge, published', [('read write', None), (None, ['read', 'write'])])

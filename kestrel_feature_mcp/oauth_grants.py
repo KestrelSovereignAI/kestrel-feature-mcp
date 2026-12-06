@@ -508,18 +508,23 @@ class OAuthGrantStore:
             raise OAuthGrantChanged('OAuth grant changed before durable custody was acknowledged')
         return actual
 
-    async def begin_authorization(self, binding, *, expected=None, acknowledge_unknown=False):
-        self._require_top_level()
-        self._binding(binding)
+    @staticmethod
+    def require_authorization_admission(expected, *, acknowledge_unknown):
         if type(acknowledge_unknown) is not bool:
             raise OAuthGrantRejected('OAuth unknown-outcome acknowledgment must be explicit')
         if expected is not None:
             _record(expected, OAuthGrantSnapshot)
-            self._expected(expected, binding)
             if expected.state in {'active', 'refreshing'}:
                 raise OAuthGrantRejected('Disconnect the original OAuth grant before authorization')
             if expected.state == 'exchanging' and not acknowledge_unknown:
                 raise OAuthGrantRejected('OAuth exchange outcome is unknown; explicit acknowledgment is required')
+
+    async def begin_authorization(self, binding, *, expected=None, acknowledge_unknown=False):
+        self._require_top_level()
+        self._binding(binding)
+        self.require_authorization_admission(expected, acknowledge_unknown=acknowledge_unknown)
+        if expected is not None:
+            self._expected(expected, binding)
         secret = secrets.token_urlsafe(32)
         actual = await self._replace(binding, None, 'authorizing', expected, claim_secret=secret,
                                      new_generation=secrets.token_hex(32))

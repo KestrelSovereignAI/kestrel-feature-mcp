@@ -80,10 +80,9 @@ class BudgetedTransport(httpx2.AsyncBaseTransport):
 class GuardedAuth(httpx2.Auth):
     """Apply role policy around the SDK's public HTTP authentication generator.
 
-    The original request and response objects are retained. The SDK owns
-    discovery, PKCE, callback validation, token exchange and authentication.
-    Interactive acquisition and resource credentials use separate policies.
-    This wrapper never interprets or rewrites native request/response payloads.
+    The original HTTP objects are retained for the SDK and the role policy.
+    Interactive acquisition can stop the SDK flow after verified discovery.
+    Resource credentials run the complete SDK flow under their own policy.
     """
 
     def __init__(self, provider: httpx2.Auth, policy: AuthFlowPolicy, *, stop_after_response=None):

@@ -150,8 +150,11 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
         assert document["grant_types"] == ["authorization_code", "refresh_token"]
         assert document["response_types"] == ["code"] and document["scope"] == "read"
         state.registered_client = secrets.token_urlsafe(18)
-        return JSONResponse({"client_id": state.registered_client, **document,
-            **options.get("registration_receipt_fields", {})}, status_code=201)
+        receipt = {"client_id": state.registered_client, **document,
+            **options.get("registration_receipt_fields", {})}
+        for field in options.get("omitted_registration_fields", ()):
+            receipt.pop(field)
+        return JSONResponse(receipt, status_code=201)
 
     async def authorize(request):
         state.requests.append(("GET", "/authorize"))

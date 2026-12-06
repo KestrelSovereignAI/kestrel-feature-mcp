@@ -303,7 +303,7 @@ async def refresh_child(config):
     ("drive", "invalid_grant"), ("drive", "ambiguous_refresh"),
     ("gmail", "native_console"), ("drive", "native_console"), ("docs", "native_console"),
     ("slides", "native_console"), ("sheets", "native_console"),
-    ("gmail", "challenge"),
+    ("gmail", "challenge"), ("gmail", "scope_challenge"),
 ])
 async def test_registered_google_code_and_refresh(product, mutation, owned_oauth_key, tmp_path, monkeypatch,
                                                   native_tool_effect_agent):
@@ -339,10 +339,13 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             }})
         assert envelope["method"] == "server/discover"
         recorded.append("discover")
-        if mutation == "challenge":
+        if mutation in {"challenge", "scope_challenge"}:
             metadata_url = urlsplit(url)._replace(path="/.well-known/oauth-protected-resource/mcp/v1").geturl()
+            challenge = f'Bearer resource_metadata="{metadata_url}"'
+            if mutation == "scope_challenge":
+                challenge += ', scope="https://www.googleapis.com/auth/gmail.modify"'
             return JSONResponse({}, status_code=401, headers={
-                "WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}"',
+                "WWW-Authenticate": challenge,
             })
         return JSONResponse({"jsonrpc": "2.0", "id": envelope["id"], "result": {
             "resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {},

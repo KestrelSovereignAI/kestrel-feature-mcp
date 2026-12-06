@@ -153,8 +153,9 @@ Workspace uses the registered-client setup below. Track live vendor acceptance i
 Kestrel starts discovery with the native `server/discover` request over
 Streamable HTTP. When discovery returns an OAuth challenge, the MCP SDK
 discovers the provider metadata and handles CIMD consent. For dynamic
-registration, the SDK performs the registration exchange. Authlib exchanges
-the authorization code for dynamic registration and for public discovery.
+registration, Kestrel sends the SDK-built request and validates the
+SDK-parsed receipt. Authlib exchanges the authorization code for dynamic
+registration and for public discovery.
 For connectors using the value-free `?login` selector,
 Kestrel preserves the exact resource identifier and the advertised metadata URL.
 Authlib also performs explicit, single-attempt refresh.

@@ -535,6 +535,7 @@ class BootstrapPolicy:
     def accept_registration(self, client, scope):
         selected = self.selection
         if (not self._registration_sent or selected.registered_with is not None
+                or not {"grant_types", "token_endpoint_auth_method"} <= client.model_fields_set
                 or client.token_endpoint_auth_method != "none" or client.client_secret is not None
                 or [str(uri) for uri in client.redirect_uris or []] != [selected.redirect_uri]
                 or set(client.grant_types or ()) != {"authorization_code", "refresh_token"}
@@ -566,7 +567,7 @@ class BootstrapPolicy:
             raise GrantRejected('The selected issuer does not support direct OAuth authorization code consent')
         approved_grant_types = grant_types if 'offline_access' in selected.scopes else None
         protected = self._protected_metadata if self.registration_endpoint is not None else None
-        requested = self._scope_hint
+        requested = self._scope_hint if self.public_discovery or protected is not None else None
         if requested is None and (protected is None or protected.scopes_supported is None):
             requested = ' '.join(sorted(selected.scopes))
         scopes = get_client_metadata_scopes(requested, protected, issuer, approved_grant_types)
