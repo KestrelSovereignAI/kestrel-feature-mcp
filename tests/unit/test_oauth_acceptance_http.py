@@ -80,6 +80,7 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
     callback = f"http://127.0.0.1:{callback_port}/oauth/callback"
     state = SimpleNamespace(issuer=None, client_id=None, access_token="native-fixture-access",
                             codes={}, requests=[], release_body=asyncio.Event(),
+                            registered_client=None,
                             registry_requests=[], registry_started=asyncio.Event(), registry_release=asyncio.Event())
 
     async def held_body(content):
@@ -124,6 +125,8 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
         if "issuer_scopes" in options:
             document["scopes_supported"] = options["issuer_scopes"]
         document.update(options.get("issuer_profile", {}))
+        if options.get("dynamic_registration"):
+            document.setdefault("registration_endpoint", state.issuer + "/register")
         if options.get("stall_metadata"):
             return StreamingResponse(held_body(json.dumps(document).encode()),
                                      media_type="application/json")
@@ -135,21 +138,37 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
             response.set_cookie('metadata-session', 'owned-fixture', secure=True)
         return response
 
+    async def register(request):
+        state.requests.append(("POST", "/register"))
+        assert options["dynamic_registration"]
+        assert state.registered_client is None
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        document = await request.json()
+        assert document["redirect_uris"] == [state.redirect_uri]
+        assert document["application_type"] == "web"
+        assert document["token_endpoint_auth_method"] == "none"
+        assert document["grant_types"] == ["authorization_code", "refresh_token"]
+        assert document["response_types"] == ["code"] and document["scope"] == "read"
+        state.registered_client = secrets.token_urlsafe(18)
+        return JSONResponse({"client_id": state.registered_client, **document,
+            **options.get("registration_receipt_fields", {})}, status_code=201)
+
     async def authorize(request):
         state.requests.append(("GET", "/authorize"))
         fields = parse_qs(request.url.query, strict_parsing=True)
-        assert fields["client_id"] == [state.client_id]
+        assert fields["client_id"] == [state.registered_client or state.client_id]
         assert fields["redirect_uri"] == [state.redirect_uri]
         assert fields["resource"] == [resource_id]
         assert fields["code_challenge_method"] == ["S256"]
         assert fields["scope"] == ["read"]
         # The independent AS fetches the actual CIMD over HTTPS as well.
-        endpoint = await assert_safe_url(state.client_id, allowed_schemes=("https",))
-        async with httpx2.AsyncClient(transport=pinned_httpx2_async_transport(endpoint),
-                                     trust_env=False) as client:
-            identity_response = await client.get(state.client_id)
-            assert identity_response.status_code == 200
-            assert identity_response.json()["redirect_uris"] == fields["redirect_uri"]
+        if state.registered_client is None:
+            endpoint = await assert_safe_url(state.client_id, allowed_schemes=("https",))
+            async with httpx2.AsyncClient(transport=pinned_httpx2_async_transport(endpoint),
+                                         trust_env=False) as client:
+                identity_response = await client.get(state.client_id)
+                assert identity_response.status_code == 200
+                assert identity_response.json()["redirect_uris"] == fields["redirect_uri"]
         code = secrets.token_urlsafe(32)
         state.codes[code] = fields
         returned = "wrong-attempt" if options.get("wrong_callback_state") else fields["state"][0]
@@ -184,7 +203,7 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
         if options.get("omit_token_scope"):
             result.pop("scope")
         if fields["grant_type"] == ["refresh_token"] and options.get("refresh"):
-            assert fields["client_id"] == [state.client_id]
+            assert fields["client_id"] == [state.registered_client or state.client_id]
             assert fields["resource"] == [resource_id]
             assert fields["scope"] == ["read"]
             assert fields["refresh_token"] == ["native-fixture-refresh"]
@@ -197,7 +216,7 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
                 return Response(json.dumps(result, ensure_ascii=True), media_type='application/json')
             return token_response(result)
         assert fields["grant_type"] == ["authorization_code"]
-        assert fields["client_id"] == [state.client_id]
+        assert fields["client_id"] == [state.registered_client or state.client_id]
         assert fields["redirect_uri"] == [state.redirect_uri]
         assert fields["resource"] == [resource_id]
         assert "client_secret" not in fields and "authorization" not in request.headers
@@ -206,6 +225,7 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
             hashlib.sha256(fields["code_verifier"][0].encode("ascii")).digest(),
         ).rstrip(b"=").decode("ascii")
         assert original["code_challenge"] == [challenge]
+        result["expires_in"] = options.get("initial_expires_in", result["expires_in"])
         result["refresh_token"] = "native-fixture-refresh"
         return token_response(result)
 
@@ -233,7 +253,8 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
     app = Starlette(routes=[Route("/client.json", identity),
                            Route("/v0.1/servers", registry),
                            Route("/.well-known/oauth-authorization-server", metadata),
-                           Route("/authorize", authorize), Route("/token", token, methods=["POST"])])
+                           Route("/authorize", authorize), Route("/token", token, methods=["POST"]),
+                           Route("/register", register, methods=["POST"])])
     async with serve_http(app, tmp_path / "issuer", certificate_host="issuer.example") as issuer_peer:
         issuer_port = urlsplit(issuer_peer.url).port
         state.issuer = f"https://issuer.example:{issuer_port}"

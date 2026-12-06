@@ -250,8 +250,9 @@ async def mcp_http_server(request, tmp_path, app_resource_html):
                 and b"authorization" not in headers)
             if not public_discovery and headers.get(b"authorization") != ("Bearer " + oauth["access_token"]).encode():
                 requests.append((scope, b""))
-                challenge = (f'Bearer resource_metadata="{oauth["metadata"]}", '
-                             f'scope="{oauth.get("challenge_scope", "read")}"')
+                challenge = f'Bearer resource_metadata="{oauth["metadata"]}"'
+                if (scope_hint := oauth.get("challenge_scope", "read")) is not None:
+                    challenge += f', scope="{scope_hint}"'
                 return await Response(status_code=401, headers={
                     "WWW-Authenticate": challenge,
                 })(scope, receive, send)

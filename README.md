@@ -143,17 +143,19 @@ Enable the feature's OAuth settings before opening **MCP connectors**:
 Enter the HTTPS MCP server URL and the requested scopes, then choose
 **Authorize connector**. Consent opens in the same tab. Return to Console and
 choose **Connect** after authorization completes. This profile uses a public
-Client ID Metadata Document, PKCE S256 and issuer-bound responses. Google
-Workspace uses the registered-client setup below. The registered-client
-profile supports the five Google Workspace endpoints listed there. Other
-providers require CIMD for this profile. Track live vendor acceptance in
+Client ID Metadata Document (CIMD), PKCE S256 and issuer-bound responses.
+On hosts that support dynamic registration, Kestrel uses the issuer's
+advertised registration endpoint when CIMD is unavailable. Kestrel saves the
+issued public client ID with the grant and reuses it on refresh. Google
+Workspace uses the registered-client setup below. Track live vendor acceptance in
 [#3679](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3679).
 
 Kestrel starts discovery with the native `server/discover` request over
 Streamable HTTP. When discovery returns an OAuth challenge, the MCP SDK
-discovers the provider metadata and exchanges the authorization code. When
-discovery is public, Kestrel reads the published OAuth metadata and Authlib
-exchanges the code. For connectors using the value-free `?login` selector,
+discovers the provider metadata and handles CIMD consent. For dynamic
+registration, the SDK performs the registration exchange. Authlib exchanges
+the authorization code for dynamic registration and for public discovery.
+For connectors using the value-free `?login` selector,
 Kestrel preserves the exact resource identifier and the advertised metadata URL.
 Authlib also performs explicit, single-attempt refresh.
 Tokens are encrypted with the SDK's agent key. Provision the normal

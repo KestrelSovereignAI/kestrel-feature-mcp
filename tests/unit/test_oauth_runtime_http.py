@@ -337,10 +337,24 @@ async def test_pending_catalog_search_cannot_return_withdrawn_host_presets(oauth
     assert fresh.json()['connectors'] == [replacement]
 
 
-async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_consent(oauth_runtime, monkeypatch):
+@pytest.mark.parametrize('profile', ['cimd', 'registered', 'public-discovery-registration'])
+async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_consent(
+        oauth_runtime, monkeypatch, profile):
     b = oauth_runtime
+    dynamic_registration = profile != 'cimd'
+    b.peer.options['dynamic_registration'] = True
+    if dynamic_registration:
+        b.peer.options['no_cimd'] = True
+        b.peer.resource.settings['oauth'].update(challenge_scope=None, metadata_scopes=None)
+    if profile == 'public-discovery-registration':
+        b.peer.resource.settings['oauth'].update(public_discovery=True,
+            public_discovery_result={'versions': [LATEST_MODERN_VERSION]})
     name = await authorize(b)
     await connect(b, name)
+    binding = (await b.runtime._credentials[name].store.read_tokens(b.runtime._credentials[name].snapshot)).binding
+    identity = b.app.state.mcp_oauth_policy.client_id
+    assert binding.registered_with == (identity if dynamic_registration else None)
+    assert (binding.client_id != identity) is dynamic_registration
     await b.host.close()
     before = list(b.peer.resource.requests), list(b.peer.requests)
     forbidden_attempts = []
@@ -360,10 +374,51 @@ async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_
     assert (b.peer.resource.requests, b.peer.requests) == before
     assert forbidden_attempts == []
     await connect(b, name, refresh=True)
+    assert b.peer.requests.count(('POST', '/register')) == int(dynamic_registration)
     assert b.peer.requests.count(('GET', '/authorize')) == 1
     assert b.peer.requests.count(('POST', '/token')) == 2
     result = await b.client.post('/api/owned-credential-call')
     assert result.status_code == 200 and b.peer.resource.witness == ['owned-effect'], result.text
+
+
+@pytest.mark.parametrize('changed', [
+    {'redirect_uris': ['https://other.example/callback']},
+    {'token_endpoint_auth_method': 'client_secret_post', 'client_secret': 'owned-secret'},
+    {'scope': 'read write'},
+])
+async def test_dynamic_registration_refuses_changed_client_receipt_before_consent(oauth_runtime, changed):
+    b = oauth_runtime
+    b.peer.options.update(dynamic_registration=True, no_cimd=True, registration_receipt_fields=changed)
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 400
+    assert 'authorization_url' not in result.json()
+    assert b.peer.requests.count(('POST', '/register')) == 1
+    assert not any(path in {'/authorize', '/token'} for _, path in b.peer.requests)
+    assert not (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+
+
+@pytest.mark.parametrize('challenge, published', [('read write', None), (None, ['read', 'write'])])
+async def test_dynamic_registration_refuses_excess_scope_before_registration(oauth_runtime, challenge, published):
+    b = oauth_runtime
+    b.peer.options.update(dynamic_registration=True, no_cimd=True)
+    b.peer.resource.settings['oauth'].update(challenge_scope=challenge, metadata_scopes=published)
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 409
+    assert result.json()['error']['code'] == 'mcp_oauth_additional_scope_approval_required'
+    assert not any(path in {'/register', '/authorize', '/token'} for _, path in b.peer.requests)
+
+
+async def test_dynamic_registration_refuses_another_origin_before_network_io(oauth_runtime):
+    b = oauth_runtime
+    b.peer.options.update(dynamic_registration=True, no_cimd=True,
+        issuer_profile={'registration_endpoint': b.peer.selection.server_url + '/register'})
+    result = await b.client.post('/api/mcp/oauth/authorizations', json={
+        'server_url': b.peer.selection.server_url, 'scopes': ['read']})
+    assert result.status_code == 400 and 'authorization_url' not in result.json()
+    assert not any(path in {'/register', '/authorize', '/token'} for _, path in b.peer.requests)
+    assert not any(scope['path'].endswith('/register') for scope, _ in b.peer.resource.requests)
 
 
 async def test_local_disconnect_deletes_tokens_and_enablement_without_remote_revocation_claim(oauth_runtime):

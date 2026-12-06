@@ -86,9 +86,10 @@ class GuardedAuth(httpx2.Auth):
     This wrapper never interprets or rewrites native request/response payloads.
     """
 
-    def __init__(self, provider: httpx2.Auth, policy: AuthFlowPolicy):
+    def __init__(self, provider: httpx2.Auth, policy: AuthFlowPolicy, *, stop_after_response=None):
         self.provider = provider
         self.policy = policy
+        self.stop_after_response = stop_after_response
 
     async def async_auth_flow(self, request: httpx2.Request):
         flow = self.provider.async_auth_flow(request)
@@ -101,6 +102,8 @@ class GuardedAuth(httpx2.Auth):
                 await self.policy.request(outgoing)
                 incoming = yield outgoing
                 await self.policy.response(incoming)
+                if self.stop_after_response is not None and self.stop_after_response():
+                    return
                 try:
                     outgoing = await flow.asend(incoming)
                 except StopAsyncIteration:

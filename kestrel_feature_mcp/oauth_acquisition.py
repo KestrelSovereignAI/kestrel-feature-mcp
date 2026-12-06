@@ -6,11 +6,15 @@ from dataclasses import replace
 from functools import partial
 import time
 
-from mcp.client.auth.utils import create_client_info_from_metadata_url, create_oauth_metadata_request
+from mcp.client.auth.exceptions import OAuthRegistrationError
+from mcp.client.auth.utils import (
+    create_client_info_from_metadata_url, create_oauth_metadata_request, handle_registration_response,
+)
 
 from .oauth_grants import OAuthGrantBinding, OAuthGrantTokens
 from .oauth_policy import (
-    DISCOVERY_PROBE_BODY, DISCOVERY_PROBE_HEADERS, GrantRejected, ResourceGrantRejected, positive_seconds,
+    DISCOVERY_PROBE_BODY, DISCOVERY_PROBE_HEADERS, GrantRejected, ResourceGrantRejected,
+    _read_metadata_response, positive_seconds,
 )
 from ._lifecycle import run_cleanup_steps
 
@@ -52,7 +56,8 @@ class IntentTokenStorage:
             raise GrantRejected('Authorization intent requires one original approved redirect')
         binding = OAuthGrantBinding(self.agent_did, self.principal_id, self.connection_id,
             selected.server_url, selected.resource, selected.issuer, selected.client_id,
-            selected.redirect_uri, requested, selected.protected_metadata, selected.authorization_metadata)
+            selected.redirect_uri, requested, selected.protected_metadata, selected.authorization_metadata,
+            registered_with=selected.registered_with)
         self.check()
         self.claim = await self.store.begin_authorization(binding, expected=expected,
             acknowledge_unknown=acknowledge_unknown)
@@ -130,7 +135,9 @@ class AuthorizationOperation:
         self._ready = asyncio.get_running_loop().create_future()
         self._callback = asyncio.get_running_loop().create_future()
         self.policy = BootstrapPolicy(server_url, identity, scopes,
-            on_exchange=self._begin_exchange, on_rejection=self.storage_rejection, response_max_bytes=budgets['response_max_bytes'])
+            on_exchange=self._begin_exchange, on_rejection=self.storage_rejection,
+            response_max_bytes=budgets['response_max_bytes'],
+            allow_registration=budgets.get('supports_dynamic_registration') is True)
         self.storage = IntentTokenStorage(self.policy, store, agent_did=agent_did,
             principal_id=principal_id, connection_id=connection_id, check=self._check)
 
@@ -150,9 +157,14 @@ class AuthorizationOperation:
         binding = await self.storage.authorize(expected=self.expected,
             acknowledge_unknown=self.acknowledge_unknown)
         self._check()
-        self._ready.set_result({'handle': self.handle, 'authorization_url': url,
+        result = {'handle': self.handle, 'authorization_url': url,
             'state': state, 'issuer': binding.issuer, 'resource': binding.resource,
-            'scopes': sorted(binding.scopes)})
+            'scopes': sorted(binding.scopes)}
+        if binding.registered_with is not None:
+            result['dynamic_registration'] = {
+                'client_id': binding.client_id, 'endpoint': self.policy.registration_endpoint,
+            }
+        self._ready.set_result(result)
 
     async def _receive_callback(self):
         result = await self._callback
@@ -169,7 +181,24 @@ class AuthorizationOperation:
                 return
         raise GrantRejected('Published OAuth metadata was not found')
 
-    async def _acquire_from_metadata(self, grant_types, http_options):
+    async def _register_public_client(self, client, metadata, scope):
+        request = self.policy.registration_request(metadata, scope)
+        self._check()
+        response = await client.send(request, auth=None, stream=True)
+        try:
+            if response.status_code not in {200, 201}:
+                raise GrantRejected('OAuth client registration failed')
+            await _read_metadata_response(response, self.budgets['response_max_bytes'])
+            try:
+                registered = await handle_registration_response(response)
+            except OAuthRegistrationError:
+                raise GrantRejected('The OAuth client registration receipt is invalid') from None
+            self._check()
+            return self.policy.accept_registration(registered, scope)
+        finally:
+            await response.aclose()
+
+    async def _acquire_from_metadata(self, metadata, http_options):
         from hmac import compare_digest
         from authlib.common.security import generate_token
         from authlib.integrations.httpx_client import AsyncOAuth2Client
@@ -183,9 +212,14 @@ class AuthorizationOperation:
                 redirect_uri=self.identity.redirect_uri, **client_auth,
                 code_challenge_method='S256', **http_options,
                 event_hooks={'request': [self.policy.request], 'response': [self.policy.response]}) as client:
-            await self._find_metadata(client, self.policy.resource_metadata_urls)
-            await self._find_metadata(client, self.policy.authorization_metadata_urls)
+            if self.policy.registration_endpoint is None:
+                await self._find_metadata(client, self.policy.resource_metadata_urls)
+                await self._find_metadata(client, self.policy.authorization_metadata_urls)
+            grant_types = None if metadata is None else metadata.grant_types
             authorization_endpoint, token_endpoint, scope = self.policy.metadata_consent(grant_types)
+            if self.policy.registration_endpoint is not None:
+                scope = await self._register_public_client(client, metadata, scope)
+                client.client_id = self.policy.selection.client_id
             client.scope = scope
             verifier = generate_token(64)
             resource = {'resource': self.policy.selection.resource} if google is None else {}
@@ -230,7 +264,10 @@ class AuthorizationOperation:
             provider = OAuthClientProvider(server_url=self.server_url, client_metadata=metadata,
                 storage=self.storage, redirect_handler=self._redirect,
                 callback_handler=self._receive_callback, client_metadata_url=self.identity.client_id)
-            auth = GuardedAuth(provider, self.policy)
+            # Use the same guarded consent path as public discovery after an
+            # issuer selects registration. The SDK supplies the RFC 7591 request.
+            auth = GuardedAuth(provider, self.policy,
+                stop_after_response=lambda: self.policy.registration_endpoint is not None)
         self._transport = BudgetedTransport(OriginPinnedTransport(lambda: self.policy.approved_origins),
             self.budgets['response_max_bytes'], self.budgets['network_seconds'])
         http_options = {'transport': self._transport, 'headers': {'Accept-Encoding': IDENTITY_ACCEPT_ENCODING},
@@ -245,8 +282,8 @@ class AuthorizationOperation:
                 # its own native MCP negotiation and tool discovery.
                 if auth is not None and response.status_code in {401, 403}:
                     raise ResourceGrantRejected('The resource rejected the completed OAuth authorization')
-            if metadata is None or self.policy.public_discovery:
-                await self._acquire_from_metadata(None if metadata is None else metadata.grant_types, http_options)
+            if metadata is None or self.policy.public_discovery or self.policy.registration_endpoint is not None:
+                await self._acquire_from_metadata(metadata, http_options)
         self._check()
         if self.storage.snapshot is None:
             raise GrantRejected('The native OAuth exchange did not commit a grant')
