@@ -1,0 +1,2 @@
+mcp @ https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1/mcp-2.3.1.dev19%2Bg77001c96.ttl1-py3-none-any.whl#sha256=67756847507944dc69fca53cd72751b9a1da60aef01f038828160c6640c44e14
+mcp-types @ https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1/mcp_types-2.3.1.dev19%2Bg77001c96.ttl1-py3-none-any.whl#sha256=48a385acf7c275d99a0895a4a36fd8f71bb1cd8a26bc3fa2174ad362d8c82963

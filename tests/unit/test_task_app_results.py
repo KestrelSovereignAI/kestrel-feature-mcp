@@ -1,7 +1,10 @@
 """Native OAuth Task delivery through the App's original authenticated View."""
 
+import asyncio
+from datetime import UTC, datetime
 from uuid import uuid4
 
+from mcp import types
 import pytest
 
 from kestrel_feature_mcp.remote import remote_owner
@@ -24,16 +27,26 @@ pytestmark = [
 ]
 
 
+async def wait_for_observation(runtime, handle, status):
+    async with asyncio.timeout(8):
+        while True:
+            record = await runtime.host.store.read_handle(handle)
+            if record.observation is not None and record.observation.get('status') == status:
+                return record
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.skipif(not hasattr(types.Request, 'normalize_cache_ttl'), reason='requires the released Kestrel MCP SDK')
 async def test_actual_app_task_completes_through_its_original_view(oauth_runtime, apps_sandbox_url):
     b = oauth_runtime
     b.agent._mcp_oauth_host_policy = b.app.state.mcp_oauth_policy
     await b.feature.set_config({
         'oauth': {'enabled': True, 'close_seconds': 2.0},
         'inputs': {'enabled': True},
+        'tasks': True,
         'apps': {'enabled': True, 'host': {'sandbox_url': apps_sandbox_url,
                                            'host_origin': 'https://console.example'}},
     })
-    await b.feature._start_tasks({'maintenance_seconds': 60.0})
     name = await authorize(b)
     await connect(b, name)
     owner = remote_owner(name)
@@ -52,12 +65,13 @@ async def test_actual_app_task_completes_through_its_original_view(oauth_runtime
     original, replacement = first.json()['view_id'], second.json()['view_id']
     peer = b.peer.resource.settings['extensions'][0]
     peer.tool_name = 'app_mutate'
+    peer.created_at = peer.last_updated_at = datetime.now(UTC).isoformat()
     tool = await b.client.post(f'/api/mcp/apps/views/{original}/tools/call', params=query, json={
         'name': 'app_mutate', 'operation_id': uuid4().hex, 'arguments': {'text': 'deferred View work'},
     })
     assert tool.status_code == 202, tool.text
     task = tool.json()['task']
-    assert peer.calls == ['started']
+    assert peer.calls.count('started') == 1
     assert peer.tool_requests[0]['arguments'] == {'text': 'deferred View work'}
 
     runtime = b.feature._task_runtime
@@ -65,7 +79,7 @@ async def test_actual_app_task_completes_through_its_original_view(oauth_runtime
     delivery = (await runtime.host.store.open_submission(record)).delivery
     assert (delivery.kind, delivery.session_id, delivery.view_token) == ('app', 'credential-chat', original)
     peer.status = 'input_required'
-    awaiting_input = await runtime.observe(record.handle)
+    awaiting_input = await wait_for_observation(runtime, record.handle, 'input_required')
     assert awaiting_input.pending_inputs.keys() == {'form'}
     headers = {'X-Kestrel-Task-Result': task['reference']}
     url = f'/api/mcp/apps/views/{original}/tasks/{record.handle}'
@@ -76,12 +90,12 @@ async def test_actual_app_task_completes_through_its_original_view(oauth_runtime
     }
     foreign = await b.client.post(other_url + '/responses', params=query, headers=headers, json=submitted)
     assert foreign.status_code == 403
-    assert peer.calls == ['started', 'get']
+    assert 'update' not in peer.calls
     accepted = await b.client.post(url + '/responses', params=query, headers=headers, json=submitted)
     assert accepted.status_code == 200 and accepted.json()['status'] == 'ok', accepted.text
-    settled = await runtime.observe(record.handle)
+    settled = await wait_for_observation(runtime, record.handle, 'completed')
     assert settled.phase == 'SETTLED'
-    assert peer.calls == ['started', 'get', 'update', 'get']
+    assert peer.calls.count('started') == peer.calls.count('update') == 1
 
     result = await b.client.get(url, params=query, headers=headers)
     assert result.status_code == 200, result.text

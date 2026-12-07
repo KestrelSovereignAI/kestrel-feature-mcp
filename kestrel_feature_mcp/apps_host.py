@@ -92,9 +92,10 @@ class MCPAppsFeatureMixin:
     def _new_mcp_connection(self, *args, **kwargs):
         self._require_open()
         extensions = list(kwargs.pop('extensions', ()))
-        if self._task_runtime is not None:
+        if self._tasks_enabled or self._task_runtime is not None:
             from .oauth_credentials import GrantBearerAuth
             if isinstance(kwargs.get('auth'), GrantBearerAuth):
+                self._require_tasks_ready()
                 extensions.append(self._task_runtime.extension())
         if self._input_settings.enabled:
             self._require_inputs_ready()

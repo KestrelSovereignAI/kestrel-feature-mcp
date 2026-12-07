@@ -623,10 +623,26 @@ this delivery provides durable forms for governed tool calls. Unknown or
 already-consumed continuations remain fenced against replay, including when
 native execution completed but result storage or delivery failed.
 
-Durable MCP Tasks remains a separate capability and is not advertised yet.
-Its implementation uses the official SDK's public extension interface and the
-published Tasks schema, while MCP stays on the published official Python SDK.
-There is no MCP SDK fork or private protocol translation layer.
+Durable MCP Tasks can be enabled for governed OAuth tool calls on the published
+Tasks schema. Install the matched `mcp` and `mcp-types` wheels from the
+[Kestrel MCP SDK release](https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/tag/kestrel-mcp-2.3.1.dev19-ttl1)
+in the same Python environment as Core and the MCP Feature.
+
+```sh
+uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-feature-mcp/v0.28.0/requirements/mcp-tasks-sdk.txt
+```
+
+Set `tasks` to `true` in the MCP Feature configuration and enable the Inputs
+and OAuth hosts. Core applies its original tool permission and
+`mcp-tasks` capability policy to each eligible connection.
+
+```json
+{"tasks": true, "inputs": {"enabled": true}, "oauth": {"enabled": true}}
+```
+
+The SDK wheels preserve Task retention at the native response parser. Each
+wheel is pinned by digest in the requirements file, and the SDK and types wheels
+share the same release version.
 
 The connection layer can explicitly return the SDK's native claimed result with
 `allow_claimed=True`, including after MRTR. `BoundMCPCaller.request_task` accepts
@@ -639,7 +655,7 @@ integration is still required before enabling the capability.
 `MCPConnection.supports_task_claims` diagnoses the capability adopted by the
 current connection; later extension-object mutations do not change that session.
 
-The private Task runtime now composes with Core's live registered-handler proof
+The Task runtime composes with Core's live registered-handler proof
 and joint Input custody. It admits the actual OAuth credential before capturing
 its immutable authorization generation, retains original decided arguments and
 the canonical Tool contract, and reserves custody before a declaring call.
@@ -657,22 +673,20 @@ expired Input waits. Unknown wire outcomes retain custody and prevent automatic
 replay. Known pre-execution rejections preserve the native error evidence.
 Completed dispatches release their bounded owner hold after audit and publication.
 
-The private observation path uses a separate SDK connection for a bounded
+The observation worker uses a separate SDK connection for a bounded
 `tasks/get` under the original OAuth authorization. Core rechecks that grant
 before storing a result and can publish status-only waits to the original chat.
 A stopped watch stays stopped.
 
-Through the private Task host, an operator can answer the original Task form
+Through the Task host, an operator can answer the original Task form
 and an authenticated sovereign operator can request cancellation. Core applies
 the original tool permission and journals the native request before sending.
 The original chat or physical App View can receive the final result. Closing a
 View ends its local interaction and preserves the remote Task.
 
-Public Task configuration stays disabled. Activation requires the published
-SDK fix for the
+The released SDK includes the native fix for the
 [TTL normalization defect](https://github.com/modelcontextprotocol/python-sdk/issues/3866).
-Run the retention check with the candidate published SDK installed before
-enabling Tasks.
+Run the retention check against the installed SDK when qualifying a release.
 
 ```sh
 python -m pytest tests/unit/test_tasks_native_peer.py -k preserves_task_retention --runxfail

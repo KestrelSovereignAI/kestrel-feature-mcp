@@ -247,6 +247,21 @@ jobs:
       - name: Verify native Tasks against the published Everything server
         run: .venv-test/bin/python -m tests.conformance.everything_tasks
         timeout-minutes: 2
+      - name: Verify Task activation from installed packages and the released Kestrel SDK
+        if: matrix.python-version == '3.13'
+        run: |
+          uv pip install --python .venv-test/bin/python -r requirements/mcp-tasks-sdk.txt
+          uv pip check --python .venv-test/bin/python
+          python_path="$PWD/.venv-test/bin/python"
+          task_tests="$RUNNER_TEMP/installed-task-tests"
+          mkdir -p "$task_tests"
+          git archive HEAD tests pyproject.toml | tar -x -C "$task_tests"
+          cd "$task_tests"
+          "$python_path" -c 'from mcp import types; assert hasattr(types.Request, "normalize_cache_ttl")'
+          "$python_path" -m pytest -q --runxfail \
+            tests/unit/test_tasks_native_peer.py::test_sdk_preserves_task_retention_on_the_wire \
+            tests/unit/test_task_restart.py tests/unit/test_task_app_results.py
+        timeout-minutes: 5
       - name: Preserve official conformance reports
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -65,8 +65,7 @@ async def test_declaring_native_call_reserves_before_wire_and_retains_the_exact_
     assert submission.authorization.principal_digest == b.credential.lease.principal_id
     assert submission.authorization.slot_id == b.credential.lease.slot_id
     assert response.json()['status'] == 'partial' and response.json()['data']['mcp_task'] == record.handle
-    assert not b.feature.config_schema['properties'].get('tasks')
-    assert not getattr(b.agent, 'supports_mcp_task_host', False)
+    assert (await b.feature.get_config())['tasks'] is False
 
 
 async def test_declaring_task_requires_the_bound_connections_exact_oauth_lease(
@@ -168,9 +167,32 @@ async def test_two_real_responders_can_start_only_one_native_continuation(
     assert record.phase == 'ATTACHED' and len(record.continuity['operations']) == 1
 
 
-async def test_public_tasks_configuration_remains_unavailable(credential_boundary):
-    with pytest.raises(ValueError, match='configuration accepts'):
-        await credential_boundary.feature.set_config({'tasks': {'enabled': True}})
+async def test_tasks_configuration_requires_input_and_oauth(credential_boundary):
+    feature = credential_boundary.feature
+    before = await feature.get_config()
+    assert feature.config_schema['properties']['tasks']['type'] == 'boolean'
+    assert before['tasks'] is False
+    with pytest.raises(ValueError, match='Inputs and OAuth'):
+        await feature.set_config({'tasks': True})
+    assert await feature.get_config() == before
+    assert feature._task_host is None
+
+
+async def test_tasks_configuration_requires_a_boolean(credential_boundary):
+    feature = credential_boundary.feature
+    with pytest.raises(TypeError, match='must be a boolean'):
+        await feature.set_config({'tasks': 'false'})
+    assert (await feature.get_config())['tasks'] is False
+
+
+@pytest.mark.skipif(hasattr(types.Request, 'normalize_cache_ttl'), reason='requires the official SDK without the fix')
+async def test_tasks_configuration_refuses_sdk_without_retention_fix(credential_boundary):
+    feature = credential_boundary.feature
+    before = await feature.get_config()
+    with pytest.raises(TypeError, match='Task retention fix'):
+        await feature.set_config({'tasks': True, 'inputs': {'enabled': True}, 'oauth': {'enabled': True}})
+    assert await feature.get_config() == before
+    assert feature._task_runtime is None
 
 
 @pytest.mark.parametrize('code', [types.METHOD_NOT_FOUND, types.INVALID_PARAMS, types.HEADER_MISMATCH])

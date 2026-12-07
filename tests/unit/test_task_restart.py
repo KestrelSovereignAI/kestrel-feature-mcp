@@ -7,22 +7,28 @@ import os
 from pathlib import Path
 import sys
 
+from mcp import types
+import pytest
+
 from tests.unit.test_task_observation import (
     credential_boundary as credential_boundary, oauth_peers as oauth_peers,
-    oauth_runtime as oauth_runtime, pytestmark, start_task,
+    oauth_runtime as oauth_runtime, pytestmark, expire_grant, start_task,
 )
 
 
+@pytest.mark.skipif(not hasattr(types.Request, 'normalize_cache_ttl'), reason='requires the released Kestrel MCP SDK')
 async def test_fresh_process_observes_and_delivers_the_original_task(oauth_runtime, tmp_path):
     b = oauth_runtime
     peer = b.peer.resource.settings['extensions'][0]
     peer.created_at = peer.last_updated_at = datetime.now(UTC).isoformat()
-    _, original = await start_task(b)
+    name, original = await start_task(b, configured=True)
     part, = b.task_parts
     await b.feature._close_tasks()
+    await expire_grant(b, name)
     await b.feature._close_oauth()
     assert b.feature._task_runtime is b.feature._oauth_runtime is None
     peer.status = 'completed'
+    before_restart = list(peer.calls)
     exchanges = b.peer.requests.count(('POST', '/token'))
     configuration = {
         'root': str(tmp_path),
@@ -49,5 +55,6 @@ async def test_fresh_process_observes_and_delivers_the_original_task(oauth_runti
     result = json.loads(stdout)
     assert result['status'] == 'completed'
     assert result['result']['content'] == [{'type': 'text', 'text': 'actual deferred result'}]
-    assert peer.calls == ['started', 'get']
-    assert b.peer.requests.count(('POST', '/token')) == exchanges
+    assert before_restart[0] == 'started' and before_restart[1:].count('started') == 0
+    assert peer.calls == [*before_restart, 'get']
+    assert b.peer.requests.count(('POST', '/token')) == exchanges + 1

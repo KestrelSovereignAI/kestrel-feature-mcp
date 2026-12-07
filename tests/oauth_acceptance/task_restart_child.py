@@ -44,19 +44,16 @@ async def main(configuration):
             await agent._register_feature(feature)
             owned.push_async_callback(agent._unregister_feature_runtime, feature, unload=True)
             await feature.set_config({'oauth': {'enabled': True, 'close_seconds': 2.0},
-                'inputs': {'enabled': True}})
-            await feature._start_tasks({'maintenance_seconds': 60.0})
+                'inputs': {'enabled': True}, 'tasks': True})
             assert not feature._remote_connections
             runtime = feature._task_runtime
             original = await runtime.host.store.read_handle(configuration['handle'])
-            assert original.phase == 'ATTACHED' and original.observation is None
+            assert original.phase in {'ATTACHED', 'SETTLED'}
             settled = original
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(8):
                 while settled.phase != 'SETTLED':
-                    await runtime.maintain(observe=True)
+                    await asyncio.sleep(0.05)
                     settled = await runtime.host.store.read_handle(original.handle)
-                    if settled.phase != 'SETTLED':
-                        await asyncio.sleep(0.05)
             assert settled.phase == 'SETTLED'
             assert not feature._remote_connections
 

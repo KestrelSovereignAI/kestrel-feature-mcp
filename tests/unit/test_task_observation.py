@@ -30,15 +30,16 @@ pytestmark = [
 ]
 
 
-async def start_task(b, *, clock=None, schema=None, operation_seconds=None, task_policy=None):
+async def start_task(b, *, clock=None, schema=None, operation_seconds=None, task_policy=None, configured=False):
     if operation_seconds is not None:
         b.app.state.mcp_oauth_policy = b.app.state.mcp_oauth_policy.model_copy(
             update={'operation_seconds': operation_seconds})
     b.agent._mcp_oauth_host_policy = b.app.state.mcp_oauth_policy
     await b.feature.set_config({'oauth': {'enabled': True, 'close_seconds': 2.0,
-        'maintenance_seconds': 60.0}, 'inputs': {'enabled': True}})
+        'maintenance_seconds': 60.0}, 'inputs': {'enabled': True}, 'tasks': configured})
     b.host, b.runtime = b.feature._oauth_host, b.feature._oauth_runtime
-    await b.feature._start_tasks({'maintenance_seconds': 60.0, 'host': task_policy or {}})
+    if not configured:
+        await b.feature._start_tasks({'maintenance_seconds': 60.0, 'host': task_policy or {}})
     if clock is not None:
         b.feature._input_host.authority.clock = clock
     if schema is not None:

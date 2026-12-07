@@ -1,8 +1,7 @@
 """Native Task claims under Core's original governed handler custody.
 
-This component is private until the provider and Apps acceptance gates pass.
-It shares the confirmed tool batch and original-method Input runtime; there
-is no alternative tool registry, response route or MCP wire adapter.
+This component shares the confirmed tool batch and original-method Input
+runtime for OAuth connections that negotiate Tasks.
 """
 
 from functools import partial

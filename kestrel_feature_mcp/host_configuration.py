@@ -8,6 +8,7 @@ from copy import deepcopy
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from mcp import types
 from packaging.version import Version
 
 from kestrel_sdk.features.contributions import WaitProviderRegistration
@@ -34,6 +35,7 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
         self._host_router = None
         self._input_settings = InputSettings()
         self._input_host = self._input_runtime = None
+        self._tasks_enabled = False
         self._task_host = self._task_runtime = self._task_maintenance = None
         create_wait_provider = getattr(self.agent, 'create_mcp_task_wait_provider', None)
         self._task_wait = (create_wait_provider(self)
@@ -44,8 +46,21 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             return ()
         return (WaitProviderRegistration(self.contribution_owner, self._task_wait.kind, self._task_wait),)
 
+    def _require_tasks_contract(self, inputs, oauth):
+        if not inputs.enabled or not oauth.enabled:
+            raise ValueError('MCP Tasks require the Inputs and OAuth hosts to be enabled')
+        if not hasattr(types.Request, 'normalize_cache_ttl'):
+            raise TypeError('MCP Tasks require the Task retention fix in the Kestrel MCP SDK release')
+        if self._task_wait is None or not callable(getattr(self.agent, 'create_mcp_task_host', None)):
+            raise TypeError("MCP Tasks require Core's durable Task host and wait provider")
+
+    def _require_tasks_ready(self):
+        if self._task_host is None or self._task_runtime is None:
+            raise MCPFeatureClosingError('MCP Task host is unavailable')
+        self._task_host.require_prepared()
+
     async def _start_tasks(self, settings):
-        """Private composition; public Tasks configuration remains unavailable."""
+        """Start the Task owner under the current host configuration generation."""
         settings = TaskSettings.model_validate(settings)
         self._require_inputs_ready()
         if self._task_host is not None:
@@ -104,6 +119,7 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
         properties = {
             'apps': AppsSettings.model_json_schema(), 'oauth': OAuthSettings.model_json_schema(),
             'inputs': InputSettings.model_json_schema(),
+            'tasks': {'type': 'boolean', 'title': 'MCP Tasks', 'default': False},
         }
         # Each nested Pydantic model generates document-relative references.
         definitions = {}
@@ -115,19 +131,24 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
     async def get_config(self):
         return {'apps': self._apps_settings.model_dump(mode='json'),
             'oauth': self._oauth_settings.model_dump(mode='json'),
-            'inputs': self._input_settings.model_dump(mode='json')}
+            'inputs': self._input_settings.model_dump(mode='json'), 'tasks': self._tasks_enabled}
 
     async def set_config(self, config):
         async with self._lifecycle_transition, self._docker_operations, self._docker_initialization:
             self._require_open()
-            if not isinstance(config, dict) or set(config) - {'apps', 'oauth', 'inputs'}:
-                raise ValueError('MCP configuration accepts Apps, OAuth and input host settings')
+            if not isinstance(config, dict) or set(config) - {'apps', 'oauth', 'inputs', 'tasks'}:
+                raise ValueError('MCP configuration accepts Apps, OAuth, Inputs and Tasks settings')
             apps = AppsSettings.model_validate(deepcopy(config.get('apps', self._apps_settings.model_dump())))
             oauth = OAuthSettings.model_validate(deepcopy(config.get('oauth', self._oauth_settings.model_dump())))
             inputs = InputSettings.model_validate(deepcopy(config.get('inputs', self._input_settings.model_dump())))
+            tasks_enabled = config.get('tasks', self._tasks_enabled)
+            if not isinstance(tasks_enabled, bool):
+                raise TypeError('MCP Tasks setting must be a boolean')
+            if tasks_enabled:
+                self._require_tasks_contract(inputs, oauth)
             if apps.enabled or oauth.enabled or inputs.enabled:
                 self._require_governed_host()
-            # Validate both domains before retiring either original host.
+            # Validate the new configuration before retiring its original owners.
             if apps.enabled:
                 validate = getattr(self.agent, 'validate_mcp_apps_host_configuration', None)
                 if getattr(self.agent, 'supports_mcp_apps_host', None) is not True or not callable(validate):
@@ -141,7 +162,8 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
                 if getattr(self.agent, 'supports_mcp_input_host', None) is not True or not callable(validate):
                     raise TypeError('MCP input requires Core\'s authenticated durable input host')
                 inputs = inputs.model_copy(update={'host': validate(inputs.host)})
-            if apps == self._apps_settings and oauth == self._oauth_settings and inputs == self._input_settings:
+            if (apps == self._apps_settings and oauth == self._oauth_settings
+                    and inputs == self._input_settings and tasks_enabled == self._tasks_enabled):
                 await self._start_configured_hosts()
                 return
             if (self._remote_connections or self.gateway_manager is not None
@@ -153,6 +175,7 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             self._require_open()
             self._apps_settings, self._oauth_settings = apps, oauth
             self._input_settings = inputs
+            self._tasks_enabled = tasks_enabled
             await self._start_configured_hosts()
 
     async def _start_configured_hosts(self):
@@ -160,6 +183,10 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             self._require_governed_host()
         if self._oauth_settings.enabled:
             self._require_oauth_host_contract()
+        if self._tasks_enabled:
+            self._require_tasks_contract(self._input_settings, self._oauth_settings)
+            if self._task_host is not None:
+                self._require_tasks_ready()
         # Readiness refusal does not consume an existing owner's cleanup
         # failure. Explicit shutdown/re-enable joins that original owner.
         if self._apps_settings.enabled and self._apps_host is not None:
@@ -176,6 +203,8 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
                 await self._start_apps()
             if self._oauth_settings.enabled and self._oauth_host is None:
                 await self._start_oauth()
+            if self._tasks_enabled and self._task_host is None:
+                await self._start_tasks({'observe': True})
         except BaseException as error:
             await run_cleanup_steps([(True, self._close_inputs), (True, self._close_oauth), (True, self._close_apps)], failure=error)
             raise
