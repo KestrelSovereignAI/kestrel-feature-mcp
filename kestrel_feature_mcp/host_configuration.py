@@ -23,7 +23,7 @@ from .input_runtime import InputSettings, MCPInputRuntime
 from .task_runtime import TaskSettings, MCPTaskRuntime
 
 
-MCP_OAUTH_CORE_MINIMUM = Version('0.66.18')
+MCP_OAUTH_CORE_MINIMUM = Version('0.66.19')
 
 
 class MCPHostFeatureMixin(MCPAppsFeatureMixin):

@@ -39,7 +39,7 @@ def test_host_tests_require_native_apps_oauth_and_unconfirmed_outcomes():
                if Requirement(raw).name == "kestrel-sovereign"]
     floor = max(Version(spec.version) for spec in core.specifier if spec.operator == '>=')
     assert floor == MCP_OAUTH_CORE_MINIMUM
-    assert not core.specifier.contains('0.66.17')
+    assert not core.specifier.contains('0.66.18')
     assert core.specifier.contains(str(floor))
     packages = {item["name"]: item for item in tomllib.loads(
         (ROOT / "uv.lock").read_text())["package"]}
