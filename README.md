@@ -634,7 +634,8 @@ uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-f
 
 Set `tasks` to `true` in the MCP Feature configuration and enable the Inputs
 and OAuth hosts. Core applies its original tool permission and
-`mcp-tasks` capability policy to each eligible connection.
+`mcp-tasks` capability policy to each eligible tool call. A managed source
+checkout must resolve the same SDK wheels in its lock before enabling Tasks.
 
 ```json
 {"tasks": true, "inputs": {"enabled": true}, "oauth": {"enabled": true}}
@@ -681,6 +682,8 @@ A stopped watch stays stopped.
 Through the Task host, an operator can answer the original Task form
 and an authenticated sovereign operator can request cancellation. Core applies
 the original tool permission and journals the native request before sending.
+An action can wait for an in-flight observation of that Task to retire, up to
+the OAuth close budget.
 The original chat or physical App View can receive the final result. Closing a
 View ends its local interaction and preserves the remote Task.
 

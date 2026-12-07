@@ -1,11 +1,101 @@
-"""Actual Core/native HTTPS regression oracles for H1 review findings."""
+"""Original owner and scheduled observation lifecycle across native HTTPS."""
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from mcp import types
 import pytest
+from kestrel_feature_mcp._lifecycle import MCPFeatureClosingError
 from kestrel_sovereign.mcp_task_store import MCPTaskConflict
+from kestrel_sovereign.storage.db.interface import DatabaseError
 from tests.unit.test_oauth_credentials import credential_boundary as credential_boundary
 from tests.unit.test_oauth_acceptance_http import oauth_peers as oauth_peers
+from tests.unit.test_oauth_runtime_http import authorize, oauth_runtime as oauth_runtime
+from tests.unit.test_task_observation import start_task
 from tests.unit.test_task_runtime import start, pytestmark
+
+
+needs_task_sdk = pytest.mark.skipif(not hasattr(types.Request, 'normalize_cache_ttl'),
+    reason='requires the released Kestrel MCP SDK')
+
+
+@needs_task_sdk
+async def test_public_task_configuration_requires_core_task_host(oauth_runtime, monkeypatch):
+    feature = oauth_runtime.feature
+    before = await feature.get_config()
+    monkeypatch.setattr(oauth_runtime.agent, 'create_mcp_task_host', None)
+    with pytest.raises(TypeError, match='durable Task host and wait provider'):
+        await feature.set_config({'tasks': True, 'inputs': {'enabled': True}, 'oauth': {'enabled': True}})
+    assert await feature.get_config() == before
+    assert feature._task_host is None
+
+
+@needs_task_sdk
+async def test_failed_task_maintenance_refuses_connection_and_preserves_cause(oauth_runtime,
+        monkeypatch, caplog):
+    b = oauth_runtime
+    feature = b.feature
+    b.agent._mcp_oauth_host_policy = b.app.state.mcp_oauth_policy
+    await feature.set_config({'tasks': True, 'inputs': {'enabled': True}, 'oauth': {'enabled': True}})
+    host = feature._task_host
+    owner = feature._task_maintenance
+    failure = DatabaseError('owned Task observation database failure')
+    stop = asyncio.Event()
+
+    async def fail_after_authorization(*, observe):
+        await stop.wait()
+        raise failure
+
+    monkeypatch.setattr(host, 'maintain', fail_after_authorization)
+    name = await authorize(b)
+    stop.set()
+    with pytest.raises(DatabaseError) as stopped:
+        await asyncio.wait_for(asyncio.shield(owner), 5)
+    assert stopped.value is failure
+    assert 'MCP Task maintenance owner failed' in caplog.text
+
+    with pytest.raises(MCPFeatureClosingError) as unavailable:
+        await feature.set_config({'tasks': True})
+    assert unavailable.value.__cause__ is failure
+    response = await b.client.post(f'/api/mcp/oauth/connections/{name}/connect', json={'refresh': False})
+    assert response.status_code == 503, response.text
+    assert name not in feature._remote_connections
+
+    with pytest.raises(DatabaseError) as first_reopen:
+        await feature.initialize()
+    assert first_reopen.value is failure
+    assert host.retired
+    await feature.initialize()
+    assert feature._task_host is not host
+    assert (await feature.get_config())['tasks'] is True
+
+
+@needs_task_sdk
+async def test_public_task_host_toggle_keeps_original_result_custody(oauth_runtime):
+    b = oauth_runtime
+    peer = b.peer.resource.settings['extensions'][0]
+    peer.created_at = peer.last_updated_at = datetime.now(UTC).isoformat()
+    _, original = await start_task(b, configured=True)
+    first_host = b.feature._task_host
+    await b.feature.shutdown()
+    assert first_host.retired
+    await b.feature.initialize()
+    second_host = b.feature._task_host
+    assert second_host is not first_host
+
+    await b.feature.set_config({'tasks': False})
+    assert second_host.retired and b.feature._task_host is None
+    peer.status = 'completed'
+    await b.feature.set_config({'tasks': True})
+    renewed = b.feature._task_host
+    assert renewed is not second_host
+    async with asyncio.timeout(8):
+        while True:
+            retained = await renewed.store.read_handle(original.handle)
+            assert retained.binding == original.binding
+            if retained.phase == 'SETTLED':
+                break
+            await asyncio.sleep(0.05)
+    assert retained.observation['status'] == 'completed'
+    assert peer.calls.count('started') == 1
 
 
 async def test_shutdown_cancels_task_maintenance_before_waiting_for_feature_gate(

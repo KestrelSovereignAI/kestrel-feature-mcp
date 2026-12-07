@@ -10,6 +10,7 @@ import pytest
 from kestrel_feature_mcp.remote import remote_owner
 from kestrel_sovereign.features.security.permissions import PermissionLevel
 from tests.unit.test_oauth_runtime_http import authorize, connect
+from tests.unit.test_task_mutation import mutate_during_observation
 from tests.unit.test_task_observation import (
     credential_boundary as credential_boundary, oauth_peers as oauth_peers, oauth_runtime as oauth_runtime,
 )
@@ -91,7 +92,8 @@ async def test_actual_app_task_completes_through_its_original_view(oauth_runtime
     foreign = await b.client.post(other_url + '/responses', params=query, headers=headers, json=submitted)
     assert foreign.status_code == 403
     assert 'update' not in peer.calls
-    accepted = await b.client.post(url + '/responses', params=query, headers=headers, json=submitted)
+    accepted = await mutate_during_observation(runtime, peer, record.handle,
+        lambda: b.client.post(url + '/responses', params=query, headers=headers, json=submitted))
     assert accepted.status_code == 200 and accepted.json()['status'] == 'ok', accepted.text
     settled = await wait_for_observation(runtime, record.handle, 'completed')
     assert settled.phase == 'SETTLED'

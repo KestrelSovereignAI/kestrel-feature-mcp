@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 from copy import deepcopy
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -25,6 +26,7 @@ from .task_runtime import TaskSettings, MCPTaskRuntime
 
 
 MCP_OAUTH_CORE_MINIMUM = Version('0.66.19')
+logger = logging.getLogger(__name__)
 
 
 class MCPHostFeatureMixin(MCPAppsFeatureMixin):
@@ -55,9 +57,17 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             raise TypeError("MCP Tasks require Core's durable Task host and wait provider")
 
     def _require_tasks_ready(self):
-        if self._task_host is None or self._task_runtime is None:
+        owner = self._task_maintenance
+        if owner is not None and owner.done() and not owner.cancelled():
+            raise MCPFeatureClosingError('MCP Task maintenance owner stopped') from owner.exception()
+        if owner is None or owner.done() or self._task_host is None or self._task_runtime is None:
             raise MCPFeatureClosingError('MCP Task host is unavailable')
         self._task_host.require_prepared()
+
+    @staticmethod
+    def _report_task_maintenance_failure(owner):
+        if not owner.cancelled() and (error := owner.exception()) is not None:
+            logger.error('MCP Task maintenance owner failed', exc_info=error)
 
     async def _start_tasks(self, settings):
         """Start the Task owner under the current host configuration generation."""
@@ -86,6 +96,7 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
                     host.withdraw()
             self._task_maintenance = asyncio.create_task(maintain(), context=contextvars.Context(),
                 name='mcp-task-local-custody')
+            self._task_maintenance.add_done_callback(self._report_task_maintenance_failure)
         except BaseException as error:
             await run_cleanup_steps([(True, self._close_tasks)], failure=error)
             raise

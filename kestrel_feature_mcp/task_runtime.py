@@ -4,8 +4,10 @@ This component shares the confirmed tool batch and original-method Input
 runtime for OAuth connections that negotiate Tasks.
 """
 
-from functools import partial
+import asyncio
 import logging
+from contextlib import AsyncExitStack
+from functools import partial
 
 from mcp import types
 from mcp.shared.exceptions import MCPError
@@ -46,6 +48,7 @@ class MCPTaskRuntime:
         self._registrations = {}
         self._observations = {}
         self._observation_lifecycle = {}
+        self._task_operations = {}
 
     def register(self, owner, registered):
         self._registrations[owner] = tuple(registered)
@@ -84,8 +87,11 @@ class MCPTaskRuntime:
 
     async def maintain(self, *, observe):
         for handle in await self.host.maintain(observe=observe):
+            if handle in self._task_operations:
+                continue
             try:
-                await self.observe(handle, scheduled=True)
+                async with connection_lifecycle(self._task_operations, handle):
+                    await self.observe(handle, scheduled=True)
             except* (ResourceError, MCPFeatureClosingError, GrantRejected, SSRFError,
                     *MCP_CONNECTION_ERRORS) as error:
                 logger.debug('MCP Task observation did not finish (%s)', type(error).__name__)
@@ -139,7 +145,16 @@ class MCPTaskRuntime:
         oauth = self.feature._oauth_runtime
         registered = self._registered(tool)
         mutation = self.host.actions.round(registered.binding, context, arguments)
-        async with oauth.host.borrow_task_mutation(mutation) as lease:
+        # Wait only for the original transport's retirement. The mutation
+        # enters Core's lease and reserves its durable intent after the wait.
+        async with AsyncExitStack() as operation:
+            try:
+                async with asyncio.timeout(oauth.settings.close_seconds):
+                    await operation.enter_async_context(
+                        connection_lifecycle(self._task_operations, context.task_handle))
+            except TimeoutError as error:
+                raise ResourceConflict('Original MCP Task observation is still retiring') from error
+            lease = await operation.enter_async_context(oauth.host.borrow_task_mutation(mutation))
             async with lease.operation() as check:
                 request = self._mutation_request(mutation, context.action, arguments)
                 connection, auth, contract, current_grant = await self._prepare_task_connection(

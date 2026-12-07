@@ -1,15 +1,80 @@
 """Actual governed native Task updates and cancellations over OAuth and TLS."""
 
 import asyncio
+from datetime import UTC, datetime
 import json
 from uuid import uuid4
 
+from mcp import types
 import pytest
 
 from tests.unit.test_task_observation import (
     credential_boundary as credential_boundary, oauth_peers as oauth_peers,
     oauth_runtime as oauth_runtime, pytestmark, start_task,
 )
+
+
+async def mutate_during_observation(runtime, peer, handle, send, *, release_observation=True):
+    polling, respond = asyncio.Event(), asyncio.Event()
+    original_response = peer.before_response
+
+    async def pause_status(result):
+        if 'status' in result:
+            polling.set()
+            await respond.wait()
+        return result
+
+    peer.before_response = pause_status
+    request = None
+    try:
+        await asyncio.wait_for(polling.wait(), 5)
+        request = asyncio.create_task(send())
+        async with asyncio.timeout(5):
+            while not request.done():
+                gate = getattr(runtime, '_task_operations', {}).get(handle)
+                if gate is not None and gate.users == 2:
+                    break
+                await asyncio.sleep(0.01)
+        if request.done():
+            pytest.fail((await request).text)
+        if release_observation:
+            respond.set()
+        return await asyncio.wait_for(request, 5)
+    finally:
+        respond.set()
+        peer.before_response = original_response
+        if request is not None and not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.skipif(not hasattr(types.Request, 'normalize_cache_ttl'), reason='requires the released Kestrel MCP SDK')
+@pytest.mark.parametrize('release_observation', [True, False], ids=['retired', 'deadline'])
+async def test_public_task_cancellation_waits_for_scheduled_observation(oauth_runtime, release_observation):
+    b = oauth_runtime
+    b.app.state.mcp_oauth_policy = b.app.state.mcp_oauth_policy.model_copy(
+        update={'network_seconds': 4.0, 'operation_seconds': 18.0})
+    peer = b.peer.resource.settings['extensions'][0]
+    peer.created_at = peer.last_updated_at = datetime.now(UTC).isoformat()
+    _, original = await start_task(b, configured=True)
+    part, = b.task_parts
+    route = f'/api/mcp/task-results/{original.handle}/cancel'
+    response = await mutate_during_observation(b.feature._task_runtime, peer, original.handle,
+        lambda: b.client.post(route, params={'session_id': 'credential-chat'},
+            json={'operation_id': uuid4().hex}, headers={'X-Kestrel-Task-Result': part['data']['reference']}),
+        release_observation=release_observation)
+    if not release_observation:
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            'success': False, 'error': 'Original MCP Task observation is still retiring',
+        }
+        assert 'cancel' not in peer.calls
+        retained = await b.feature._task_host.store.read_handle(original.handle)
+        assert not retained.control['mutations']
+        return
+    assert response.status_code == 200 and response.json()['status'] == 'ok', response.text
+    assert peer.calls.count('started') == peer.calls.count('cancel') == 1
+    assert peer.calls.index('get') < peer.calls.index('cancel')
 
 
 @pytest.mark.parametrize('kind', ['update', 'cancel'])
