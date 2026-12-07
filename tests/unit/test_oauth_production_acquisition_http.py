@@ -59,10 +59,15 @@ async def approve(peer, started):
         response = await browser.get(started['authorization_url'])
     assert response.status_code == 302
     returned = response.headers['Location']
-    assert returned.split('?', 1)[0] == peer.selection.redirect_uri
-    fields = parse_qs(urlsplit(returned).query)
+    expected = parse_qs(urlsplit(started['authorization_url']).query)['redirect_uri'][0]
+    assert returned.split('?', 1)[0] == expected
+    callback = urlsplit(returned)
+    fields = parse_qs(callback.query)
     assert fields['state'] == [started['state']]
-    return {key: value[0] for key, value in fields.items()}
+    payload = {key: value[0] for key, value in fields.items()}
+    if callback.path != urlsplit(peer.selection.redirect_uri).path:
+        payload['issuer_callback_path'] = callback.path
+    return payload
 
 
 async def slot(attempt):

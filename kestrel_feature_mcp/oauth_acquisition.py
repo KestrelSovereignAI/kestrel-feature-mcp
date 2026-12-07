@@ -137,7 +137,8 @@ class AuthorizationOperation:
         self.policy = BootstrapPolicy(server_url, identity, scopes,
             on_exchange=self._begin_exchange, on_rejection=self.storage_rejection,
             response_max_bytes=budgets['response_max_bytes'],
-            allow_registration=budgets.get('supports_dynamic_registration') is True)
+            allow_registration=budgets.get('supports_dynamic_registration') is True,
+            allow_issuer_redirect=budgets.get('supports_issuer_redirect') is True)
         self.storage = IntentTokenStorage(self.policy, store, agent_did=agent_did,
             principal_id=principal_id, connection_id=connection_id, check=self._check)
 
@@ -163,6 +164,7 @@ class AuthorizationOperation:
         if binding.registered_with is not None:
             result['dynamic_registration'] = {
                 'client_id': binding.client_id, 'endpoint': self.policy.registration_endpoint,
+                'issuer_redirect': self.policy.selection.issuer_callback_path is not None,
             }
         self._ready.set_result(result)
 
@@ -222,6 +224,7 @@ class AuthorizationOperation:
             if self.policy.registration_endpoint is not None:
                 scope = await self._register_public_client(client, metadata, scope)
                 client.client_id = self.policy.selection.client_id
+                client.redirect_uri = self.policy.selection.redirect_uri
             client.scope = scope
             verifier = generate_token(64)
             resource = {'resource': self.policy.selection.resource} if google is None else {}
@@ -314,8 +317,7 @@ class AuthorizationOperation:
         check()
         if self._task is None or self._callback.done() or self._withdrawn:
             raise GrantRejected('The original OAuth operation cannot accept another callback')
-        if callback.get('iss') != self.policy.selection.issuer:
-            raise GrantRejected('The OAuth response did not identify the selected issuer')
+        self.policy.validate_callback(callback.get('iss'), callback.get('issuer_callback_path'))
         if callback.get('error') is not None:
             await self.cancel(check)
             raise GrantRejected('The authorization server denied this OAuth request')

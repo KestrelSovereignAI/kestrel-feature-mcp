@@ -145,10 +145,23 @@ Enter the HTTPS MCP server URL and the requested scopes, then choose
 choose **Connect** after authorization completes. This profile uses a public
 Client ID Metadata Document (CIMD), PKCE S256 and issuer-bound responses.
 On hosts that support dynamic registration, Kestrel uses the issuer's
-advertised registration endpoint when CIMD is unavailable. Kestrel saves the
+advertised registration endpoint when CIMD is unavailable. The host
+also supports registering an issuer-specific callback with servers that
+omit the response issuer. Kestrel saves the
 issued public client ID with the grant and reuses it on refresh. Google
 Workspace uses the registered-client setup below. Track live vendor acceptance in
 [#3679](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3679).
+
+For a large tool catalog, set `oauth.tool_allowlists` to the native tools
+you want to mount for an exact connector endpoint. Kestrel validates these
+names against the authenticated catalog each time it connects. The configured
+tools still follow the normal per-tool permission rules.
+
+```json
+{"oauth":{"enabled":true,"tool_allowlists":{
+  "https://mcp.paperoffice.ai/claude":["po_workspaces_list"]
+}}}
+```
 
 Kestrel starts discovery with the native `server/discover` request over
 Streamable HTTP. When discovery returns an OAuth challenge, the MCP SDK

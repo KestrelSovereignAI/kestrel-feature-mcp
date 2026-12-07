@@ -57,6 +57,18 @@ def test_connector_presets_have_resolvable_refs_in_the_host_config_schema():
     assert not validator.is_valid(configuration)
 
 
+@pytest.mark.parametrize(("endpoint", "tools"), [
+    ("https://resource.example/mcp?token=private", ["read"]),
+    ("https://resource.example/mcp", []),
+    ("https://resource.example/mcp", [""]),
+    ("https://resource.example/mcp", ["read", "read"]),
+    ("https://resource.example/mcp", [f"tool-{index}" for index in range(65)]),
+])
+def test_oauth_tool_allowlists_require_exact_endpoints_and_bounded_unique_names(endpoint, tools):
+    with pytest.raises(ModelValidationError):
+        OAuthSettings.model_validate({"tool_allowlists": {endpoint: tools}})
+
+
 def test_connector_search_projects_only_selectable_schema_validated_remotes():
     path = Path(__file__).parents[1] / 'fixtures' / 'official_registry_v0_1.json'
     payload = json.loads(path.read_text())
