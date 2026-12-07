@@ -585,7 +585,8 @@ async def test_sdk_preserves_task_retention_on_the_wire(mcp_http_server, method,
             observed = result.ttl_ms
     assert peer.calls == (["started", "get"] if method == "tasks/get" else ["started"])
     assert not mcp_http_server.witness
-    if wire_ttl is not None and wire_ttl < 0 and observed == 0:
+    if (not hasattr(types.Request, "normalize_cache_ttl")
+            and wire_ttl is not None and wire_ttl < 0 and observed == 0):
         pytest.xfail("MCP Python SDK #3866 changed the Task ttlMs to zero before validation")
     assert observed == expected, f"{method} decoded ttlMs {wire_ttl!r} as {observed!r}"
 

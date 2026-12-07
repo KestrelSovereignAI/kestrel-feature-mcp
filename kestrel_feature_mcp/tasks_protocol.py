@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from math import isfinite
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 from mcp import types
 from mcp.client.extension import ClaimContext, ClientExtension, ResultClaim
@@ -99,6 +99,7 @@ class TaskIdParams(types.RequestParams):
 
 class GetTaskRequest(types.Request[TaskIdParams, Literal["tasks/get"]]):
     method: Literal["tasks/get"] = "tasks/get"
+    normalize_cache_ttl: ClassVar[bool] = False
     # The SDK mirrors the extension task ID into the native Mcp-Name header.
     name_param = "taskId"
 
