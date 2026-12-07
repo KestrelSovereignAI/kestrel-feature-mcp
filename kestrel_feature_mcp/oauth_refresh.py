@@ -28,7 +28,8 @@ class OAuthRefresher:
     This object remains owned until its original transport closes.
     """
 
-    def __init__(self, store, budgets, *, close_seconds, remaining_seconds=None, google=None):
+    def __init__(self, store, budgets, *, close_seconds, remaining_seconds=None, google=None,
+                 issuer_redirect_uri=None):
         self.store, self.budgets = store, dict(budgets)
         self._started = False
         self._transport = None
@@ -39,6 +40,7 @@ class OAuthRefresher:
         self._retiring = False
         self._remaining_seconds = remaining_seconds
         self._google = google
+        self._issuer_redirect_uri = issuer_redirect_uri
 
     async def run(self, snapshot, check):
         if self._started or self._retiring:
@@ -57,9 +59,12 @@ class OAuthRefresher:
         binding, tokens = original.binding, original.tokens
         if tokens.refresh_token is None:
             raise GrantRejected('This grant requires new authorization; it has no refresh token')
+        issuer_redirect = (binding.registered_with is not None and self._issuer_redirect_uri is not None
+                           and binding.redirect_uri == self._issuer_redirect_uri(binding.issuer))
         selected = GrantSelection(binding.server_url, binding.resource, binding.issuer,
             binding.protected_metadata, binding.authorization_metadata, binding.client_id,
-            binding.redirect_uri, tokens.scopes, self._google, registered_with=binding.registered_with)
+            binding.redirect_uri, tokens.scopes, self._google, registered_with=binding.registered_with,
+            issuer_redirect=issuer_redirect)
 
         async def begin_exchange():
             check()

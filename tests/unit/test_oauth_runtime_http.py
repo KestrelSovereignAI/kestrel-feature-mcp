@@ -18,6 +18,7 @@ from kestrel_sovereign.mcp_oauth import MCPOAuthHostPolicy
 from kestrel_sovereign.security.capability_authority import HostCapabilityAccessDenied
 
 from kestrel_feature_mcp.oauth_grants import OAuthGrantStore
+from kestrel_feature_mcp.oauth_policy import GrantRejected
 from kestrel_feature_mcp.oauth_runtime import OAuthRuntime, OAuthSettings
 from kestrel_feature_mcp.official_registry import OfficialRegistryClient, RegistrySettings
 from kestrel_feature_mcp.remote import remote_owner
@@ -334,6 +335,51 @@ async def test_oauth_allowlist_mounts_only_advertised_tools(oauth_runtime, tool)
         assert remote_owner(name) not in b.agent._tool_to_feature.values()
 
 
+async def test_authenticated_catalog_capacity_failure_retires_connection(oauth_runtime, monkeypatch):
+    b = oauth_runtime
+    monkeypatch.setattr(b.agent, "MAX_DIRECT_TOOLS", 1)
+    name = await authorize(b)
+    response = await b.client.post(f"/api/mcp/oauth/connections/{name}/connect", json={"refresh": False})
+    assert not response.is_success
+    assert name not in b.feature._remote_connections and name not in b.runtime._credentials
+    assert remote_owner(name) not in b.agent._tool_to_feature.values()
+
+
+@pytest.mark.parametrize("profile, registration", [("true", True), (None, True), (False, False)])
+async def test_unsupported_issuer_response_profiles_send_no_registration(oauth_runtime, profile, registration):
+    b = oauth_runtime
+    b.peer.options.update(dynamic_registration=registration,
+        issuer_profile={"authorization_response_iss_parameter_supported": profile})
+    response = await b.client.post("/api/mcp/oauth/authorizations", json={
+        "server_url": b.peer.selection.server_url, "scopes": ["read"],
+    })
+    assert not response.is_success
+    assert ("POST", "/register") not in b.peer.requests
+    assert not b.runtime._operations
+
+
+@pytest.mark.parametrize("change", ["path", "issuer"])
+async def test_feature_rejects_foreign_issuer_callback_before_exchange(oauth_runtime, change):
+    b = oauth_runtime
+    b.peer.options.update(dynamic_registration=True, issuer_redirect=True)
+    response = await b.client.post("/api/mcp/oauth/authorizations", json={
+        "server_url": b.peer.selection.server_url, "scopes": ["read"],
+    })
+    assert response.status_code == 200
+    started = response.json()
+    query = parse_qs(urlsplit(started["authorization_url"]).query)
+    callback = await approve(b.peer, started | {"state": query["state"][0]})
+    if change == "path":
+        callback["issuer_callback_path"] = "/oauth/mcp/callback/" + "0" * 64
+    else:
+        callback["iss"] = b.peer.selection.issuer + "/other"
+    [owner] = b.runtime._operations.values()
+    with pytest.raises(GrantRejected, match="issuer"):
+        await owner.operation.complete(callback, lambda: None)
+    assert ("POST", "/token") not in b.peer.requests
+    assert (await b.client.delete("/api/mcp/oauth/authorizations/" + started["operation_id"])).is_success
+
+
 @pytest.mark.parametrize('withdrawal', ['reconfigured', 'unrouted'])
 async def test_pending_catalog_search_cannot_return_withdrawn_host_presets(oauth_runtime, withdrawal):
     b = oauth_runtime
@@ -384,6 +430,11 @@ async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_
     if profile == 'issuer-redirect':
         assert binding.redirect_uri != shared_redirect
         assert binding.redirect_uri == b.peer.wire.state.registered_redirect_uri
+        other_redirect = b.host.issuer_redirect_uri(b.peer.selection.issuer + '/foreign')
+        policy = b.app.state.mcp_oauth_policy
+        identity = policy.model_dump(mode='json') | {'client_document': policy.client_document()}
+        assert not b.runtime._identity_matches(
+            replace(binding, redirect_uri=other_redirect), identity, b.host.issuer_redirect_uri)
     else:
         assert binding.redirect_uri == shared_redirect
     await b.host.close()

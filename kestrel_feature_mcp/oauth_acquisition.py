@@ -118,7 +118,7 @@ class AuthorizationOperation:
 
     def __init__(self, handle, store, *, agent_did, principal_id, connection_id,
                  server_url, scopes, identity, budgets, check, expected,
-                 acknowledge_unknown, close_seconds):
+                 acknowledge_unknown, close_seconds, issuer_redirect_uri=None):
         import asyncio
         from .oauth_policy import BootstrapPolicy
 
@@ -138,7 +138,7 @@ class AuthorizationOperation:
             on_exchange=self._begin_exchange, on_rejection=self.storage_rejection,
             response_max_bytes=budgets['response_max_bytes'],
             allow_registration=budgets.get('supports_dynamic_registration') is True,
-            allow_issuer_redirect=budgets.get('supports_issuer_redirect') is True)
+            issuer_redirect_uri=issuer_redirect_uri)
         self.storage = IntentTokenStorage(self.policy, store, agent_did=agent_did,
             principal_id=principal_id, connection_id=connection_id, check=self._check)
 
@@ -164,8 +164,9 @@ class AuthorizationOperation:
         if binding.registered_with is not None:
             result['dynamic_registration'] = {
                 'client_id': binding.client_id, 'endpoint': self.policy.registration_endpoint,
-                'issuer_redirect': self.policy.selection.issuer_callback_path is not None,
             }
+            if self.policy.selection.issuer_redirect:
+                result['dynamic_registration']['issuer_redirect'] = True
         self._ready.set_result(result)
 
     async def _receive_callback(self):

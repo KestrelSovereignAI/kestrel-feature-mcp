@@ -90,6 +90,11 @@ class OAuthRuntime:
         identity = self.host.client_identity(context)
         return identity, self._store(identity)
 
+    def _issuer_redirect(self, identity):
+        if identity.get('supports_issuer_redirect') is True:
+            return self.host.issuer_redirect_uri
+        return None
+
     def _name(self, server_url, principal_id):
         return remote_name_for_url(server_url, self.feature._connection_owner_did(), principal_id=principal_id)
 
@@ -166,8 +171,9 @@ class OAuthRuntime:
         snapshot = await require_current_grant()
         binding = snapshot.binding
         identity = policy.model_dump(mode='json') | {'client_document': policy.client_document()}
+        issuer_redirect_uri = policy.issuer_redirect_uri if getattr(policy, 'supports_issuer_redirect', False) else None
         try:
-            original_identity = self._identity_matches(binding, identity)
+            original_identity = self._identity_matches(binding, identity, issuer_redirect_uri)
         except GrantRejected as error:
             raise TaskObservationBlocked('credential_unavailable',
                 'The original MCP Task OAuth client registration is unavailable') from error
@@ -188,7 +194,7 @@ class OAuthRuntime:
                 raise TaskObservationBlocked('credential_unavailable',
                     'The original MCP Task OAuth client is unavailable') from error
             refresh = OAuthRefresher(store, identity, close_seconds=self.settings.close_seconds,
-                remaining_seconds=lease.remaining_seconds, google=google)
+                remaining_seconds=lease.remaining_seconds, google=google, issuer_redirect_uri=issuer_redirect_uri)
             try:
                 await refresh.run(snapshot, check)
             except GrantRejected as error:
@@ -234,7 +240,8 @@ class OAuthRuntime:
             connection_id=name, server_url=server_url, scopes=scopes,
             identity=google or ClientIdentity(document['client_id'], document['redirect_uris'][0]),
             budgets=identity, check=check, expected=None,
-            acknowledge_unknown=value['acknowledge_unknown'], close_seconds=self.settings.close_seconds)
+            acknowledge_unknown=value['acknowledge_unknown'], close_seconds=self.settings.close_seconds,
+            issuer_redirect_uri=self._issuer_redirect(identity))
         # Register the original handle before any awaited metadata or network work.
         self._operations[authorization_handle] = _AuthorizationOwner(operation)
         operation.expected = await store.read_slot(context.principal_id, name)
@@ -280,9 +287,7 @@ class OAuthRuntime:
             del self._operations[handle]
 
     @classmethod
-    def _identity_matches(cls, binding, identity):
-        from kestrel_sovereign.mcp_oauth import mcp_oauth_issuer_redirect_uri
-
+    def _identity_matches(cls, binding, identity, issuer_redirect_uri=None):
         document = identity['client_document']
         registration = cls._google_registration(binding.server_url, identity)
         if registration is not None:
@@ -291,10 +296,10 @@ class OAuthRuntime:
                 and binding.scopes <= WORKSPACE_SCOPES[binding.server_url]
                 and [binding.redirect_uri] == document['redirect_uris'])
         [shared_redirect] = document['redirect_uris']
-        issuer_redirect = binding.registered_with is not None and identity.get('supports_issuer_redirect') is True
         return ((binding.registered_with or binding.client_id) == document['client_id']
-            and (binding.redirect_uri == shared_redirect or issuer_redirect
-                 and binding.redirect_uri == mcp_oauth_issuer_redirect_uri(shared_redirect, binding.issuer)))
+            and (binding.redirect_uri == shared_redirect
+                 or binding.registered_with is not None and issuer_redirect_uri is not None
+                 and binding.redirect_uri == issuer_redirect_uri(binding.issuer)))
 
     def _status(self, snapshot, identity):
         binding = snapshot.binding
@@ -317,7 +322,7 @@ class OAuthRuntime:
                 and self._resource_rejections.get(binding.connection_id) == snapshot.revision):
             state = 'resource_rejected'
         try:
-            if not self._identity_matches(binding, identity):
+            if not self._identity_matches(binding, identity, self._issuer_redirect(identity)):
                 state, connected = 'reauthorization_required', False
         except GrantRejected:
             # Keep the saved grant visible if host configuration needs repair.
@@ -367,7 +372,8 @@ class OAuthRuntime:
         snapshot = await self._snapshot(store, context, name, check)
         if snapshot.state != 'active':
             raise GrantRejected('This OAuth grant requires new authorization or explicit local disconnect')
-        if not self._identity_matches(snapshot.binding, identity):
+        issuer_redirect_uri = self._issuer_redirect(identity)
+        if not self._identity_matches(snapshot.binding, identity, issuer_redirect_uri):
             raise GrantRejected('The OAuth client identity changed; new authorization is required')
         google = self._google_client(snapshot.binding.server_url, identity)
         if self.settings.close_seconds >= identity['lease_seconds']:
@@ -396,7 +402,7 @@ class OAuthRuntime:
 
             credential = OAuthConnectionCredential(store, snapshot, lease, identity,
                 close_seconds=self.settings.close_seconds,
-                withdraw=withdraw, google=google)
+                withdraw=withdraw, google=google, issuer_redirect_uri=issuer_redirect_uri)
             self._credentials[name] = credential
             self._resource_rejections.pop(name, None)
             ready = False
