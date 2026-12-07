@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 import time
+from typing import Annotated
 
 from kestrel_sdk.operator import OperatorAuthorizationError
 from kestrel_sdk.resources import ResourceConflict
 from kestrel_sdk.security.outbound import assert_safe_url
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from ._lifecycle import run_cleanup_steps
 from .connection import connection_lifecycle
@@ -38,6 +39,9 @@ class OAuthSettings(BaseModel):
     max_status_entries: int = Field(default=256, gt=0, le=10000)
     max_connections_per_principal: int = Field(default=8, gt=0, le=128)
     connector_presets: list[ConnectorPreset] = Field(default_factory=list, max_length=32)
+    tool_allowlists: dict[str, Annotated[list[Annotated[str, StringConstraints(
+        min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$",
+    )]], Field(min_length=1, max_length=64)]] = Field(default_factory=dict, max_length=32)
 
     @model_validator(mode='after')
     def bounded_principal(self):
@@ -45,6 +49,10 @@ class OAuthSettings(BaseModel):
             raise ValueError('OAuth principal connection quota exceeds the feature quota')
         if len({(preset.name, preset.url) for preset in self.connector_presets}) != len(self.connector_presets):
             raise ValueError('Connector preset names and endpoints must form unique pairs')
+        for url, names in self.tool_allowlists.items():
+            ConnectorPreset.validate_url(url)
+            if len(set(names)) != len(names):
+                raise ValueError('MCP tool allowlists require unique native tool names')
         return self
 
 
@@ -273,6 +281,8 @@ class OAuthRuntime:
 
     @classmethod
     def _identity_matches(cls, binding, identity):
+        from kestrel_sovereign.mcp_oauth import mcp_oauth_issuer_redirect_uri
+
         document = identity['client_document']
         registration = cls._google_registration(binding.server_url, identity)
         if registration is not None:
@@ -280,8 +290,11 @@ class OAuthRuntime:
                 and binding.client_id == registration['client_id'] and binding.resource == binding.server_url
                 and binding.scopes <= WORKSPACE_SCOPES[binding.server_url]
                 and [binding.redirect_uri] == document['redirect_uris'])
+        [shared_redirect] = document['redirect_uris']
+        issuer_redirect = binding.registered_with is not None and identity.get('supports_issuer_redirect') is True
         return ((binding.registered_with or binding.client_id) == document['client_id']
-            and [binding.redirect_uri] == document['redirect_uris'])
+            and (binding.redirect_uri == shared_redirect or issuer_redirect
+                 and binding.redirect_uri == mcp_oauth_issuer_redirect_uri(shared_redirect, binding.issuer)))
 
     def _status(self, snapshot, identity):
         binding = snapshot.binding
@@ -390,7 +403,10 @@ class OAuthRuntime:
             try:
                 await credential.admit(force_refresh=refresh)
                 check()
-                await self.feature._load_remote_connection(snapshot.binding.server_url, None, credential=credential)
+                url = snapshot.binding.server_url
+                allowlist = self.settings.tool_allowlists.get(url)
+                await self.feature._load_remote_connection(url, None, credential=credential,
+                    tool_allowlist=frozenset(allowlist) if allowlist is not None else None)
                 check()
                 ready = True
                 return self._status(credential.snapshot, identity)

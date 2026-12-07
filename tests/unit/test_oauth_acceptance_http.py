@@ -80,7 +80,7 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
     callback = f"http://127.0.0.1:{callback_port}/oauth/callback"
     state = SimpleNamespace(issuer=None, client_id=None, access_token="native-fixture-access",
                             codes={}, requests=[], release_body=asyncio.Event(),
-                            registered_client=None,
+                            registered_client=None, registered_redirect_uri=None,
                             registry_requests=[], registry_started=asyncio.Event(), registry_release=asyncio.Event())
 
     async def held_body(content):
@@ -125,6 +125,8 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
         if "issuer_scopes" in options:
             document["scopes_supported"] = options["issuer_scopes"]
         document.update(options.get("issuer_profile", {}))
+        if options.get("issuer_redirect"):
+            del document["authorization_response_iss_parameter_supported"]
         if options.get("dynamic_registration"):
             document.setdefault("registration_endpoint", state.issuer + "/register")
         if options.get("stall_metadata"):
@@ -144,12 +146,16 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
         assert state.registered_client is None
         assert "authorization" not in request.headers and "cookie" not in request.headers
         document = await request.json()
-        assert document["redirect_uris"] == [state.redirect_uri]
+        expected_redirect = state.redirect_uri
+        if options.get("issuer_redirect"):
+            expected_redirect += "/" + hashlib.sha256(state.issuer.encode()).hexdigest()
+        assert document["redirect_uris"] == [expected_redirect]
         assert document["application_type"] == "web"
         assert document["token_endpoint_auth_method"] == "none"
         assert document["grant_types"] == ["authorization_code", "refresh_token"]
         assert document["response_types"] == ["code"] and document["scope"] == "read"
         state.registered_client = secrets.token_urlsafe(18)
+        state.registered_redirect_uri = expected_redirect
         receipt = {"client_id": state.registered_client, **document,
             **options.get("registration_receipt_fields", {})}
         for field in options.get("omitted_registration_fields", ()):
@@ -160,7 +166,8 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
         state.requests.append(("GET", "/authorize"))
         fields = parse_qs(request.url.query, strict_parsing=True)
         assert fields["client_id"] == [state.registered_client or state.client_id]
-        assert fields["redirect_uri"] == [state.redirect_uri]
+        redirect_uri = state.registered_redirect_uri or state.redirect_uri
+        assert fields["redirect_uri"] == [redirect_uri]
         assert fields["resource"] == [resource_id]
         assert fields["code_challenge_method"] == ["S256"]
         assert fields["scope"] == ["read"]
@@ -178,9 +185,11 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
         parameters = {
             "code": code, "state": returned, "iss": state.issuer,
         }
+        if options.get("issuer_redirect"):
+            del parameters["iss"]
         if options.get("extra_callback_fields"):
             parameters.update(session_state="opaque-session", scope="read")
-        return RedirectResponse(state.redirect_uri + "?" + urlencode(parameters), status_code=302)
+        return RedirectResponse(redirect_uri + "?" + urlencode(parameters), status_code=302)
 
     def token_response(result):
         if options.get('token_error_status'):
@@ -220,7 +229,7 @@ async def oauth_peers(mcp_http_server, request, tmp_path, monkeypatch):
             return token_response(result)
         assert fields["grant_type"] == ["authorization_code"]
         assert fields["client_id"] == [state.registered_client or state.client_id]
-        assert fields["redirect_uri"] == [state.redirect_uri]
+        assert fields["redirect_uri"] == [state.registered_redirect_uri or state.redirect_uri]
         assert fields["resource"] == [resource_id]
         assert "client_secret" not in fields and "authorization" not in request.headers
         original = state.codes.pop(fields["code"][0])

@@ -312,6 +312,28 @@ async def test_foreign_core_principal_cannot_list_connect_disconnect_or_retire_o
     assert b.peer.resource.witness == ['owned-effect']
 
 
+@pytest.mark.parametrize("tool", ["echo", "missing"])
+async def test_oauth_allowlist_mounts_only_advertised_tools(oauth_runtime, tool):
+    b = oauth_runtime
+    url = b.peer.selection.server_url
+    await b.feature.set_config({"oauth": {"enabled": True, "close_seconds": 2.0,
+        "tool_allowlists": {url: [tool]}}})
+    b.host, b.runtime = b.feature._oauth_host, b.feature._oauth_runtime
+    name = await authorize(b)
+    if tool == "echo":
+        await connect(b, name)
+        [native] = b.feature._remote_connections[name].tools
+        assert native.name == "echo"
+        assert len([owner for owner in b.agent._tool_to_feature.values() if owner == remote_owner(name)]) == 1
+        effect = await b.client.post("/api/owned-credential-call")
+        assert effect.status_code == 200 and b.peer.resource.witness == ["owned-effect"]
+    else:
+        response = await b.client.post(f"/api/mcp/oauth/connections/{name}/connect", json={"refresh": False})
+        assert not response.is_success
+        assert name not in b.feature._remote_connections
+        assert remote_owner(name) not in b.agent._tool_to_feature.values()
+
+
 @pytest.mark.parametrize('withdrawal', ['reconfigured', 'unrouted'])
 async def test_pending_catalog_search_cannot_return_withdrawn_host_presets(oauth_runtime, withdrawal):
     b = oauth_runtime
@@ -337,14 +359,17 @@ async def test_pending_catalog_search_cannot_return_withdrawn_host_presets(oauth
     assert fresh.json()['connectors'] == [replacement]
 
 
-@pytest.mark.parametrize('profile', ['cimd', 'registered', 'public-discovery-registration'])
+@pytest.mark.parametrize('profile', ['cimd', 'registered', 'public-discovery-registration', 'issuer-redirect'])
 async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_consent(
         oauth_runtime, monkeypatch, profile):
     b = oauth_runtime
     dynamic_registration = profile != 'cimd'
     b.peer.options['dynamic_registration'] = True
-    if dynamic_registration:
+    if profile == 'issuer-redirect':
+        b.peer.options['issuer_redirect'] = True
+    elif dynamic_registration:
         b.peer.options['no_cimd'] = True
+    if dynamic_registration:
         b.peer.resource.settings['oauth'].update(challenge_scope=None, metadata_scopes=None)
     if profile == 'public-discovery-registration':
         b.peer.resource.settings['oauth'].update(public_discovery=True,
@@ -355,6 +380,12 @@ async def test_durable_grant_restarts_dormant_then_explicitly_refreshes_without_
     identity = b.app.state.mcp_oauth_policy.client_id
     assert binding.registered_with == (identity if dynamic_registration else None)
     assert (binding.client_id != identity) is dynamic_registration
+    shared_redirect = b.app.state.mcp_oauth_policy.redirect_uri
+    if profile == 'issuer-redirect':
+        assert binding.redirect_uri != shared_redirect
+        assert binding.redirect_uri == b.peer.wire.state.registered_redirect_uri
+    else:
+        assert binding.redirect_uri == shared_redirect
     await b.host.close()
     before = list(b.peer.resource.requests), list(b.peer.requests)
     forbidden_attempts = []

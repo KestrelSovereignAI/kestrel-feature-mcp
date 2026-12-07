@@ -40,7 +40,7 @@ from mcp_types import (
 )
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
 from mcp.shared.auth_utils import check_resource_allowed, resource_url_from_server_url
-from pydantic import ValidationError
+from pydantic import AnyUrl, ValidationError
 
 from .google_workspace import (
     GOOGLE_AUTHORIZATION_ENDPOINT, GOOGLE_ISSUER, GOOGLE_TOKEN_AUTH_METHOD,
@@ -351,12 +351,26 @@ class GrantSelection:
                 or not self.scopes <= WORKSPACE_SCOPES.get(self.server_url, frozenset())):
             raise GrantRejected("The registered Google client requires its exact Workspace resource and read scopes")
 
+    @property
+    def issuer_callback_path(self) -> str | None:
+        from kestrel_sovereign.mcp_oauth import (
+            MCP_OAUTH_CALLBACK_PATH, is_mcp_oauth_issuer_callback, mcp_oauth_issuer_redirect_uri,
+        )
+
+        callback = urlsplit(self.redirect_uri)
+        if not is_mcp_oauth_issuer_callback(callback.path):
+            return None
+        shared_callback = callback._replace(path=MCP_OAUTH_CALLBACK_PATH).geturl()
+        if mcp_oauth_issuer_redirect_uri(shared_callback, self.issuer) != self.redirect_uri:
+            raise GrantRejected("The OAuth callback does not belong to the selected issuer")
+        return callback.path
+
 
 class VerifiedGrantPolicy:
     """No client identity, resource, issuer or scope switch during one attempt."""
 
     def __init__(self, selection: GrantSelection, *, response_max_bytes=DEFAULT_RESPONSE_MAX_BYTES,
-                 allow_registration=False):
+                 allow_registration=False, allow_issuer_redirect=False):
         self.selection = selection
         self.response_max_bytes = response_budget(response_max_bytes)
         self.authorization_endpoint: str | None = None
@@ -364,6 +378,7 @@ class VerifiedGrantPolicy:
         self.authorization_metadata: OAuthMetadata | None = None
         self.registration_endpoint: str | None = None
         self.allow_registration = allow_registration
+        self.allow_issuer_redirect = allow_issuer_redirect
         self.direct_code_consent_supported = False
         self.resource_verified = False
         self.redirected = False
@@ -401,9 +416,20 @@ class VerifiedGrantPolicy:
         # RFC 9207 compares issuer identity strings, not URL-normalized values.
         if not self.resource_verified or document.get("issuer") != selected.issuer:
             raise GrantRejected("Authorization metadata changed the selected issuer")
+        sends_issuer = document.get("authorization_response_iss_parameter_supported", False)
+        if type(sends_issuer) is not bool:
+            raise GrantRejected("The issuer advertised invalid authorization-response metadata")
+        # The portable CIMD has one shared redirect for issuers that return iss.
+        # A distinct redirect is registered for issuers without that support.
+        issuer_redirect = (
+            not sends_issuer and selected.google is None and selected.registered_with is None
+            and self.allow_issuer_redirect and self.allow_registration and metadata.registration_endpoint is not None
+        )
+        if not sends_issuer and not (issuer_redirect or selected.issuer_callback_path):
+            raise GrantRejected("The selected issuer does not advertise authorization-response issuer validation")
         registration = None
         if (selected.google is None and selected.registered_with is None
-                and document.get("client_id_metadata_document_supported") is not True):
+                and (issuer_redirect or document.get("client_id_metadata_document_supported") is not True)):
             if not self.allow_registration or metadata.registration_endpoint is None:
                 raise GrantRejected("The selected issuer does not advertise CIMD or public client registration")
             registration = document.get("registration_endpoint")
@@ -417,8 +443,6 @@ class VerifiedGrantPolicy:
                 or "code" not in metadata.response_types_supported
                 or not metadata.authorization_endpoint or not metadata.token_endpoint):
             raise GrantRejected("The selected issuer does not support this PKCE code flow")
-        if document.get("authorization_response_iss_parameter_supported") is not True:
-            raise GrantRejected("The selected issuer does not advertise authorization-response issuer validation")
         if (selected.google is not None
                 and not {"authorization_code", "refresh_token"} <= set(metadata.grant_types_supported or [])):
             raise GrantRejected("Google Workspace requires authorization code and refresh grants")
@@ -438,6 +462,12 @@ class VerifiedGrantPolicy:
         self.authorization_endpoint, self.token_endpoint = authorization, token
         self.authorization_metadata = metadata
         self.registration_endpoint = registration
+        if issuer_redirect and selected.issuer_callback_path is None:
+            from kestrel_sovereign.mcp_oauth import mcp_oauth_issuer_redirect_uri
+
+            self.selection = replace(selected, redirect_uri=mcp_oauth_issuer_redirect_uri(
+                selected.redirect_uri, selected.issuer,
+            ))
         self.direct_code_consent_supported = (
             not document.get('require_pushed_authorization_requests')
             and not document.get('require_signed_request_object')
@@ -497,13 +527,14 @@ class BootstrapPolicy:
 
     def __init__(self, server_url: str, identity: ClientIdentity, scopes: frozenset[str],
                  *, on_exchange, on_rejection=None, response_max_bytes=DEFAULT_RESPONSE_MAX_BYTES,
-                 allow_registration=False):
+                 allow_registration=False, allow_issuer_redirect=False):
         self.server_url, self.identity, self.scopes = server_url, identity, scopes
         self.google = identity if isinstance(identity, GoogleWorkspaceClient) else None
         self.response_max_bytes = response_budget(response_max_bytes)
         self.approved_origins = {_origin(server_url, allow_query=True)}
         self.on_exchange, self.on_rejection = on_exchange, on_rejection
         self.allow_registration = allow_registration
+        self.allow_issuer_redirect = allow_issuer_redirect
         self.resource_metadata_urls: tuple[str, ...] = ()
         self.authorization_metadata_urls: tuple[str, ...] = ()
         self._verified: VerifiedGrantPolicy | None = None
@@ -526,7 +557,9 @@ class BootstrapPolicy:
         if endpoint is None or self._registration_request is not None:
             raise GrantRejected("Client registration requires its original verified issuer")
         request = create_client_registration_request(self._verified.authorization_metadata,
-            metadata.model_copy(update={"scope": scope}), endpoint)
+            metadata.model_copy(update={
+                "scope": scope, "redirect_uris": [AnyUrl(self.selection.redirect_uri)],
+            }), endpoint)
         if str(request.url) != endpoint:
             raise GrantRejected("The SDK changed the verified client registration endpoint")
         self._registration_request = request
@@ -555,6 +588,15 @@ class BootstrapPolicy:
         if self._verified is None or self._verified.authorization_endpoint is None:
             raise GrantRejected('OAuth metadata discovery is not complete')
         return self._verified.selection
+
+    def validate_callback(self, received_issuer: str | None, callback_path: str | None) -> None:
+        selected = self.selection
+        if callback_path != selected.issuer_callback_path:
+            raise GrantRejected("The OAuth response did not arrive at the issuer callback")
+        if ((received_issuer is not None or callback_path is None
+             or self._verified.authorization_metadata.authorization_response_iss_parameter_supported is True)
+                and received_issuer != selected.issuer):
+            raise GrantRejected("The OAuth response did not identify the selected issuer")
 
     @property
     def requested_scopes(self):
@@ -676,7 +718,7 @@ class BootstrapPolicy:
             if self._verified is not None and self._verified.selection != selected:
                 raise GrantRejected('Resource metadata changed during the authorization attempt')
             self._verified = VerifiedGrantPolicy(selected, response_max_bytes=self.response_max_bytes,
-                allow_registration=self.allow_registration)
+                allow_registration=self.allow_registration, allow_issuer_redirect=self.allow_issuer_redirect)
             await self._verified.response(response)
             self._protected_metadata = metadata
             self.approved_origins.add(_origin(issuer))

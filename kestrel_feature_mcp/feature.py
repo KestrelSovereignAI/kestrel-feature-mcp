@@ -539,7 +539,8 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         if saved is None or saved["state"] != state or saved.get("metadata") != metadata:
             raise RemoteMCPError("Host did not retain MCP enablement; initialize its durable store")
 
-    async def _load_remote_connection(self, url: str, expected_name: str | None, *, credential=None) -> ToolResult:
+    async def _load_remote_connection(self, url: str, expected_name: str | None, *, credential=None,
+                                      tool_allowlist: frozenset[str] | None = None) -> ToolResult:
         generation = self._lifecycle_generation
         self._require_open(generation)
         invalid = _selector_failure(url)
@@ -574,6 +575,10 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
             persistent = False
             try:
                 discovered = await record.connection.connect()
+                if tool_allowlist is not None:
+                    discovered = [tool for tool in discovered if tool.name in tool_allowlist]
+                    if len(discovered) != len(tool_allowlist):
+                        raise RemoteMCPError("The server did not advertise every configured MCP tool")
                 self._require_open()
                 authentication = "none" if credential is None else "oauth"
                 metadata = {"mode": "remote", "url": endpoint.url, "auth": authentication}
@@ -604,6 +609,8 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 mounted = self._mount_tools(
                     owner, f"remote_{name[-12:]}", record.tool_descriptions(), caller,
                 )
+                if credential is not None and discovered and mounted == 0:
+                    raise RemoteMCPError("MCP tools exceed the host registry capacity; configure a tool allowlist")
                 tools = [tool.name for tool in record.tools]
                 data = {"connection": name, "url": endpoint.url, "via": "remote", "auth": authentication,
                         "tools": tools, "mounted": mounted, "persistent": persistent,
