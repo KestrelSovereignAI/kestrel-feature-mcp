@@ -1070,9 +1070,9 @@ async def test_core_without_dynamic_registration_contract_cannot_enable_oauth(
 
     b = oauth_runtime
     await b.feature.set_config({'oauth': {'enabled': False}})
-    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.17')
+    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.18')
     before = await b.feature.get_config()
-    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.18 or newer'):
+    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.19 or newer'):
         await b.feature.set_config({'oauth': {'enabled': True}})
     assert await b.feature.get_config() == before
     assert b.feature._oauth_host is b.feature._oauth_runtime is None
@@ -1086,8 +1086,8 @@ async def test_unsupported_core_cannot_restore_an_enabled_oauth_host(oauth_runti
     configuration = await b.feature.get_config()
     assert configuration['oauth']['enabled']
     await b.feature._close_oauth()
-    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.17')
-    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.18 or newer'):
+    monkeypatch.setattr(host_configuration, 'version', lambda package: '0.66.18')
+    with pytest.raises(TypeError, match='MCP OAuth requires Core 0.66.19 or newer'):
         await b.feature.initialize()
     assert await b.feature.get_config() == configuration
     assert b.feature._oauth_host is b.feature._oauth_runtime is b.feature._oauth_maintenance is None
