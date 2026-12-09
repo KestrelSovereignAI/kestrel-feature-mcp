@@ -175,9 +175,9 @@ Authlib also performs explicit, single-attempt refresh.
 Tokens are encrypted with the SDK's agent key. Provision the normal
 Kestrel data key before authorization and preserve it across restarts. Tokens
 never enter browser storage or enablement records. Status reads do not load the
-key or decrypt credentials. A saved connection restarts dormant: the same
-principal must explicitly connect it under fresh Core authority. Changing the
-client identity requires new consent before using the old grant.
+key or decrypt credentials. A saved connection restarts dormant. In the Console,
+the same principal selects **Connect with saved grant** to restore the connector
+under fresh Core authority. Changing the client identity requires new consent.
 
 Each authorization has a random generation that survives token refresh and
 changes with replacement consent. Its hashed identity is attribution, never

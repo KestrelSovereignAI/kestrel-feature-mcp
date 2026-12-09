@@ -258,7 +258,8 @@ export function mountOAuthPanel(root, api = API, events = bus, browser = window)
             actions.className = 'mcp-connector-actions';
             const path = ROOT + '/connections/' + encodeURIComponent(row.connection_id);
             if (['authorized', 'connected', 'resource_rejected'].includes(row.state)) {
-                button(actions, row.connected ? 'Reconnect' : 'Connect', async actor => {
+                const label = row.state === 'authorized' ? 'Connect with saved grant' : row.connected ? 'Reconnect' : 'Connect';
+                button(actions, label, async actor => {
                     await request(actor, path + '/connect', { method: 'POST', body: JSON.stringify({ refresh: false }) });
                     await load(actor);
                 });
