@@ -110,7 +110,10 @@ try {
     await page.getByRole('link', { name: 'Return to Console' }).click();
     await page.waitForFunction(() => window.ownedOAuthReady);
     await expect(page.getByText('Authorized; ready to connect', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Connect', exact: true }).click();
+    const mounted = page.waitForResponse(response => response.url().endsWith('/connect')
+        && response.request().method() === 'POST' && response.request().postDataJSON().refresh === false);
+    await page.getByRole('button', { name: 'Connect with saved grant', exact: true }).click();
+    expect((await mounted).status()).toBe(200);
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
     const name = await page.evaluate(async () => {
         const { default: api } = await import('/js/api.js');
