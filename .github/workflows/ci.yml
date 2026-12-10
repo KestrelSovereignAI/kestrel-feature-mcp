@@ -114,6 +114,33 @@ jobs:
               sys.exit(1)
           print(f'Wheel OK ({len(names)} entries)')
           "
+      - name: Save the exact PR preview wheel
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-preview-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  mcp-release-preview:
+    name: Preview the installed release round trip
+    if: github.event_name == 'pull_request'
+    needs: build-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mcp-preview-wheel
+          path: ${{ runner.temp }}/mcp-preview-wheel
+      - uses: ./.github/actions/release-mcp-check
+        with:
+          candidate: feature
+          artifacts: ${{ runner.temp }}/mcp-preview-wheel
 
   apps-web:
     runs-on: ubuntu-latest
@@ -227,7 +254,7 @@ jobs:
             uv pip check --python "$VIRTUAL_ENV/bin/python"
             task_tests="$RUNNER_TEMP/installed-task-tests"
             mkdir -p "$task_tests"
-            git archive HEAD tests pyproject.toml uv.lock README.md kestrel_mcp_apps_sandbox.py .github/workflows/ci.yml |
+            git archive HEAD tests pyproject.toml uv.lock README.md kestrel_mcp_apps_sandbox.py .github/workflows/ci.yml .github/workflows/publish.yml |
               tar -x -C "$task_tests"
             cd "$task_tests"
             python -c 'from mcp import types; assert hasattr(types.Request, "normalize_cache_ttl")'

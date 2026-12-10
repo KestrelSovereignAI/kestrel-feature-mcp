@@ -6,5 +6,14 @@ COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /work
 COPY . /work
 ENV PYTHON_DOTENV_DISABLED=1 KESTREL_SKIP_DOTENV=1 KESTREL_PHOENIX_ENABLED=0 KESTREL_TRACING_ENABLED=0 UV_LINK_MODE=copy
-RUN uv sync --locked --extra test --python 3.14 && npm ci --prefix web --no-audit --no-fund
+RUN npm ci --prefix web --no-audit --no-fund
+ARG RELEASE_WHEELS=0
+RUN if [ "$RELEASE_WHEELS" = 1 ]; then \
+    uv sync --locked --extra test --no-install-project --no-install-package kestrel-sovereign --python 3.14 \
+    && uv pip install --python /work/.venv/bin/python /work/wheels/*.whl -r requirements/mcp-tasks-sdk.txt \
+    && uv pip check --python /work/.venv/bin/python \
+    && .venv/bin/python -I tests/release/verify_wheels.py; \
+  else \
+    uv sync --locked --extra test --python 3.14; \
+  fi
 CMD ["uv", "run", "--no-sync", "python", "-m", "pytest", "tests/browser", "-q", "-x", "--timeout=60", "--junitxml=/work/native-browser.xml"]

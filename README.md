@@ -418,6 +418,28 @@ relaxed to accept it.
 
 ## Development
 
+Publishing waits for the installed-wheel release check. It uses the wheel
+from the publish build and the current public wheel for the companion package.
+An isolated browser container verifies installed files against both wheels, calls a tool
+from an MCP App, retains a Task, restarts the host, refreshes the saved grant,
+and calls the App tool and reads the original Task result. The authorization
+server and MCP server are owned HTTPS test peers. The check installs the
+[Tasks SDK wheels](requirements/mcp-tasks-sdk.txt) and retains the package wheel
+digests and browser result as a workflow artifact.
+
+To gate a Core release, check out this repository at a reviewed commit and run
+`.github/actions/release-mcp-check` from that checkout with `candidate: core`.
+The runner uses Git's file inventory to build its test container.
+
+Run the same check locally with both wheel paths and a working Docker daemon:
+
+```sh
+uv run --locked python tests/browser/run_native.py \
+  --core-wheel /path/to/kestrel_sovereign-0.66.20-py3-none-any.whl \
+  --feature-wheel /path/to/kestrel_feature_mcp-0.28.1-py3-none-any.whl \
+  --output /tmp/kestrel-mcp-release-check
+```
+
 The [manual vendor OAuth acceptance spike](tests/oauth_acceptance/README.md)
 drives initial consent with the native SDK and a published Kestrel client
 identity. It has separate discovery and authorization modes and keeps tokens

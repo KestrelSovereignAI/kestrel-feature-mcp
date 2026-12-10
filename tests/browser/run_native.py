@@ -79,13 +79,23 @@ def original_container(client, image_id, receipt_path, *, command=None):
             retire_container(client, container_id, receipt, receipt_path)
 
 
-def build_image(client, repository, output):
+def add_build_file(archive, name, body, *, mode=0o644):
+    item = tarfile.TarInfo(name)
+    item.size, item.mode = len(body), mode
+    archive.addfile(item, io.BytesIO(body))
+
+
+def build_image(client, repository, output, *, wheels=()):
     runtime = json.loads((repository / 'tests/browser/runtime.json').read_text())
     names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=repository).decode().split('\0')
     inventory = {}
+    wheel_hashes = {}
     context = io.BytesIO()
     with tarfile.open(fileobj=context, mode='w') as archive:
         for name in filter(None, names):
+            if wheels and not (name.startswith(('tests/', 'web/', 'requirements/'))
+                    or name in {'.dockerignore', 'pyproject.toml', 'uv.lock', 'README.md'}):
+                continue
             path = repository / name
             if path.is_symlink() or not path.is_file():
                 raise RuntimeError(f'Browser build requires a regular tracked file: {name}')
@@ -96,15 +106,18 @@ def build_image(client, repository, output):
             # dependency caches, operator state, credentials or host mounts.
             if name == '.dockerignore':
                 body = b''
-            item = tarfile.TarInfo(name)
-            item.size, item.mode = len(body), path.stat().st_mode & 0o777
-            archive.addfile(item, io.BytesIO(body))
+            add_build_file(archive, name, body, mode=path.stat().st_mode & 0o777)
+        for wheel in wheels:
+            body = wheel.read_bytes()
+            wheel_hashes[wheel.name] = hashlib.sha256(body).hexdigest()
+            add_build_file(archive, 'wheels/' + wheel.name, body)
     context.seek(0)
     image_id = None
     with (output / 'build.jsonl').open('w') as log:
         for row in client.api.build(
             fileobj=context, custom_context=True, dockerfile='tests/browser/Dockerfile',
-            buildargs={'PLAYWRIGHT_IMAGE': runtime['image'], 'UV_IMAGE': runtime['uv_image']},
+            buildargs={'PLAYWRIGHT_IMAGE': runtime['image'], 'UV_IMAGE': runtime['uv_image'],
+                       'RELEASE_WHEELS': '1' if wheels else '0'},
             rm=True, decode=True, use_config_proxy=False,
         ):
             log.write(json.dumps(row) + '\n')
@@ -116,7 +129,8 @@ def build_image(client, repository, output):
     if not image_id:
         raise RuntimeError('Docker build did not return an immutable browser image ID')
     client.api.inspect_image(image_id)
-    save_receipt(output / 'build.json', {'image_id': image_id, 'runtime': runtime, 'source_sha256': inventory})
+    save_receipt(output / 'build.json', {'image_id': image_id, 'runtime': runtime,
+        'source_sha256': inventory, 'wheel_sha256': wheel_hashes})
     return image_id
 
 
@@ -126,8 +140,12 @@ def container_file(client, container_id, path):
         return archive.extractfile(Path(path).name).read()
 
 
-def run_acceptance(client, image_id, output):
-    with original_container(client, image_id, output / 'container.json') as (container_id, receipt):
+def run_acceptance(client, image_id, output, *, release=False):
+    command = None
+    if release:
+        command = ['/work/.venv/bin/python', '-m', 'pytest', 'tests/release/test_release_round_trip.py',
+                   '-q', '-x', '--junitxml=/work/native-browser.xml']
+    with original_container(client, image_id, output / 'container.json', command=command) as (container_id, receipt):
         client.api.start(container_id)
         receipt['test_wait'] = client.api.wait(container_id, timeout=300)
         (output / 'browser.log').write_bytes(client.api.logs(container_id))
@@ -138,7 +156,8 @@ def run_acceptance(client, image_id, output):
                   for kind in ('failure', 'error', 'skipped')}
         receipt['tests'], receipt['results'] = len(cases), counts
         save_receipt(output / 'container.json', receipt)
-        if receipt['test_wait']['StatusCode'] or not cases or any(counts.values()):
+        wrong_release_case = release and (len(cases) != 1 or not cases[0].get('name', '').startswith('test_release_round_trip['))
+        if receipt['test_wait']['StatusCode'] or not cases or any(counts.values()) or wrong_release_case:
             raise RuntimeError(f'Native browser acceptance failed; see {output / "browser.log"}')
         logging.info('Native browser acceptance passed %s cases', len(cases))
 
@@ -147,11 +166,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--cleanup', action='store_true', help='Reconcile the same original container receipt')
+    parser.add_argument('--core-wheel', type=Path)
+    parser.add_argument('--feature-wheel', type=Path)
     args = parser.parse_args()
     output = args.output.resolve()
     repository = Path(__file__).resolve().parents[2]
     if output == repository or repository in output.parents:
         parser.error('--output must be outside the source checkout')
+    if bool(args.core_wheel) != bool(args.feature_wheel):
+        parser.error('The release check requires both Core and MCP Feature wheels')
+    wheels = tuple(path.resolve(strict=True) for path in (args.core_wheel, args.feature_wheel) if path)
+    for wheel, prefix in zip(wheels, ('kestrel_sovereign-', 'kestrel_feature_mcp-')):
+        if not wheel.is_file() or not wheel.name.startswith(prefix) or wheel.suffix != '.whl':
+            parser.error(f'Expected one {prefix} release wheel')
     output.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO)
 
@@ -167,7 +194,7 @@ def main():
                 receipt = json.loads(receipt_path.read_text())
                 retire_container(client, receipt['container_id'], receipt, receipt_path)
         else:
-            run_acceptance(client, build_image(client, repository, output), output)
+            run_acceptance(client, build_image(client, repository, output, wheels=wheels), output, release=bool(wheels))
 
 
 if __name__ == '__main__':

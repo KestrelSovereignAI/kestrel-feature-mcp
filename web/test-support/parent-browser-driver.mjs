@@ -6,6 +6,7 @@ if (!['allow', 'ask', 'deny'].includes(policy)) throw new TypeError('Unknown bro
 const controlled = policy !== 'allow';
 const input = createInterface({ input: process.stdin });
 const commands = input?.[Symbol.asyncIterator]();
+const oauthFixture = process.argv[4] === 'oauth-release' ? JSON.parse((await commands.next()).value) : undefined;
 async function checkpoint(event) {
     process.stdout.write(JSON.stringify(event) + '\n');
     const command = await commands.next();
@@ -19,6 +20,7 @@ const terminate = () => { input?.close(); void closeOriginalBrowser(); };
 process.once('SIGTERM', terminate);
 try {
     const page = await browser.newPage();
+    if (oauthFixture) await page.addInitScript(value => { window.oauthAppFixture = value; }, oauthFixture);
     const calls = [];
     page.on('request', request => {
         if (request.method() === 'POST' && request.url().includes('/tools/call?')) {

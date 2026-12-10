@@ -9,6 +9,7 @@ import subprocess
 
 import pytest
 import pytest_asyncio
+import kestrel_feature_mcp
 
 from tests.unit.conftest import mcp_http_server as mcp_http_server
 from tests.unit.test_mcp_apps_host import native_apps_host as native_apps_host
@@ -56,7 +57,7 @@ async def apps_sandbox_url(tmp_path, apps_host_origin):
     }}))
     with (tmp_path / "sandbox-stderr.log").open("wb") as errors:
         child = await asyncio.create_subprocess_exec("node",
-            str(REPOSITORY / "kestrel_feature_mcp/apps_sandbox/sandbox-service.mjs"), "--config", str(config),
+            str(Path(kestrel_feature_mcp.__file__).parent / "apps_sandbox/sandbox-service.mjs"), "--config", str(config),
             env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
             stdout=asyncio.subprocess.PIPE, stderr=errors)
         try:
