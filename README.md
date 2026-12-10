@@ -629,7 +629,7 @@ Tasks schema. Install the matched `mcp` and `mcp-types` wheels from the
 in the same Python environment as Core and the MCP Feature.
 
 ```sh
-uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-feature-mcp/v0.28.0/requirements/mcp-tasks-sdk.txt
+uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-feature-mcp/v0.28.1/requirements/mcp-tasks-sdk.txt
 ```
 
 Set `tasks` to `true` in the MCP Feature configuration and enable the Inputs
