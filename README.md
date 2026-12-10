@@ -435,7 +435,7 @@ Run the same check locally with both wheel paths and a working Docker daemon:
 
 ```sh
 uv run --locked python tests/browser/run_native.py \
-  --core-wheel /path/to/kestrel_sovereign-0.66.20-py3-none-any.whl \
+  --core-wheel /path/to/kestrel_sovereign-0.66.21-py3-none-any.whl \
   --feature-wheel /path/to/kestrel_feature_mcp-0.28.1-py3-none-any.whl \
   --output /tmp/kestrel-mcp-release-check
 ```
@@ -654,10 +654,12 @@ in the same Python environment as Core and the MCP Feature.
 uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-feature-mcp/v0.28.1/requirements/mcp-tasks-sdk.txt
 ```
 
-Set `tasks` to `true` in the MCP Feature configuration and enable the Inputs
-and OAuth hosts. Core applies its original tool permission and
-`mcp-tasks` capability policy to each eligible tool call. A managed source
-checkout must resolve the same SDK wheels in its lock before enabling Tasks.
+Enable the Inputs and OAuth hosts and set `tasks` to `true` in the MCP Feature
+configuration. Native Tasks require Core's Task maintenance admission capability.
+See [Runtime requirements](#runtime-requirements). Core applies its original
+tool permission and `mcp-tasks` capability policy to each eligible tool call.
+A managed source checkout must resolve the same SDK wheels in its lock before
+enabling Tasks.
 
 ```json
 {"tasks": true, "inputs": {"enabled": true}, "oauth": {"enabled": true}}
@@ -781,9 +783,9 @@ An unfinished close retains its original owner and is retried before re-enable.
 Version 0.8.0 introduced the native components described below; 0.9.0 added
 completed post-tool policy, 0.10.0 added private initial result associations,
 and 0.10.1 added ownership through physical HTTP delivery.
-Version 0.27 uses Core 0.66.19 or newer and SDK 0.55.0 or newer for native
-Apps, OAuth dynamic registration, Google Workspace and durable tool outcome
-contracts.
+Native Tasks and the test profile require Core 0.66.21 or newer. Apps and OAuth
+use the host capability checks below, with SDK 0.55.0 or newer for native
+Apps, OAuth dynamic registration, Google Workspace and durable tool outcomes.
 Initial publication and result associations are detailed below.
 An unsupported host is refused before connecting or saving enablement.
 The host must declare `supports_durable_tool_effects` as exactly `True`.
