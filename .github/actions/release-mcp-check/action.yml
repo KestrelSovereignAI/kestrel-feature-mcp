@@ -1,0 +1,67 @@
+name: Installed MCP release round trip
+description: Exercise one OAuth, App and durable Task scenario with the candidate wheel and its released companion.
+inputs:
+  candidate:
+    description: Which package is being released, core or feature.
+    required: true
+  artifacts:
+    description: Directory of the previously built distribution artifacts.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+    - name: Test the installed release wheel pair
+      shell: bash
+      env:
+        CANDIDATE: ${{ inputs.candidate }}
+        ARTIFACTS: ${{ inputs.artifacts }}
+        UV_NO_CONFIG: '1'
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        companion=$(mktemp -d "$RUNNER_TEMP/mcp-release-companion.XXXXXX")
+        case "$CANDIDATE" in
+          core)
+            requirement='kestrel-feature-mcp'
+            core_dir="$ARTIFACTS"
+            feature_dir="$companion"
+            ;;
+          feature)
+            requirement='kestrel-sovereign'
+            core_dir="$companion"
+            feature_dir="$ARTIFACTS"
+            ;;
+          *)
+            echo 'Expected the Core or MCP Feature release candidate.' >&2
+            exit 1
+            ;;
+        esac
+        uv run --no-project --with pip --python 3.14 python -m pip --isolated download \
+          --index-url https://pypi.org/simple --no-deps --only-binary=:all: --dest "$companion" "$requirement"
+        core=("$core_dir"/kestrel_sovereign-*.whl)
+        feature=("$feature_dir"/kestrel_feature_mcp-*.whl)
+        if [[ ${#core[@]} -ne 1 || ${#feature[@]} -ne 1 ]]; then
+          echo 'Expected exactly one Core wheel and one MCP Feature wheel.' >&2
+          exit 1
+        fi
+        uv run --no-project --with 'docker==7.2.0' --python 3.14 python \
+          "$GITHUB_ACTION_PATH/../../../tests/browser/run_native.py" \
+          --core-wheel "${core[0]}" --feature-wheel "${feature[0]}" \
+          --output "$RUNNER_TEMP/mcp-release-acceptance"
+    - name: Reconcile the original browser namespace
+      if: always()
+      shell: bash
+      run: |
+        output="$RUNNER_TEMP/mcp-release-acceptance"
+        if [ -f "$output/container.json" ]; then
+          uv run --no-project --with 'docker==7.2.0' --python 3.14 python \
+            "$GITHUB_ACTION_PATH/../../../tests/browser/run_native.py" --output "$output" --cleanup
+        fi
+    - name: Preserve the wheel and browser test receipts
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: mcp-release-acceptance-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/mcp-release-acceptance/
+        if-no-files-found: warn

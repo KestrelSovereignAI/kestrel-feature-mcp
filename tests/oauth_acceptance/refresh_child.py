@@ -18,9 +18,15 @@ from kestrel_feature_mcp.oauth_refresh import OAuthRefresher
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
 
 
-def install_owned_tls(server_url, issuer, certificate):
-    authorities = {(urlsplit(url).hostname, urlsplit(url).port) for url in (server_url, issuer)}
-    assert {name for name, _ in authorities} == {'remote.example', 'issuer.example'}
+def install_owned_tls(server_url, issuer, certificate, *, console=None):
+    urls = {'remote.example': server_url, 'issuer.example': issuer}
+    if console is not None:
+        urls['console.example'] = console
+    authorities = set()
+    for name, url in urls.items():
+        parsed = urlsplit(url)
+        assert parsed.scheme == 'https' and parsed.hostname == name and parsed.port is not None
+        authorities.add((name, parsed.port))
     ports = {port for _, port in authorities}
     original_dial = httpcore2.AnyIOBackend.connect_tcp
 
