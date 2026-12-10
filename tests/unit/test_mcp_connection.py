@@ -112,7 +112,7 @@ async def test_catalog_retirement_recognizes_native_header_errors_in_aggregate_o
             error = ExceptionGroup("outer", [ExceptionGroup("native outcome", [error])])
         elif shape == "mixed":
             error = ExceptionGroup("native outcome", [error, TimeoutError("unconfirmed sibling")])
-        connection._retire_changed_contract(error)
+        connection._retire_failed_connection(error)
         assert not connection.is_connected and not original.is_current
         assert not mcp_http_server.witness
     finally:
