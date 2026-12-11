@@ -849,7 +849,8 @@ async def test_restore_refuses_unsupported_saved_configuration_before_dns(remote
         assert remote_peer.peer.witness == []
         assert not host.registered and not restored._remote_connections
         assert len(remote_peer.resolutions) == before
-        assert "Refusing unsupported" in caplog.text
+        assert ("Refusing unsupported" if unsupported.get("auth") == "oauth"
+                else "Unsupported saved remote authentication or configuration") in caplog.text
     finally:
         await restored.shutdown()
 

@@ -23,15 +23,16 @@ from typing import Dict, Any, List, Optional, Awaitable, Callable
 
 import docker
 from docker.errors import NotFound
+from docker.utils import convert_volume_binds, format_environment, split_command
 from requests.exceptions import RequestException
 
 from .connection import (
     MCPConnection, MCP_CONNECTION_ERRORS, ConnectionLifecycleGate,
-    bind_tool_caller, connection_digest, connection_lifecycle, describe_tools,
+    bind_tool_caller, connection_lifecycle, describe_tools,
     require_owner_did as _require_owner_did,
 )
-from .images import normalize_image_ref
-from ._lifecycle import run_cleanup_steps
+from .images import container_name_for_image, normalize_image_ref
+from ._lifecycle import join_maintenance, run_cleanup_steps
 
 from .constants import (
     SESSION_CONNECT_TIMEOUT_SHORT,
@@ -71,9 +72,8 @@ MCP_OWNER_LABEL = "io.kestrel.mcp.agent-did"
 MCP_IMAGE_LABEL = "io.kestrel.mcp.image"
 
 
-def container_name_for_image(image_name: str, owner_did: str) -> str:
-    """Stable resource identity shared by load, restore and manager startup."""
-    return f"mcp-{connection_digest(normalize_image_ref(image_name), owner_did)}"
+class ContainerLaunchConflict(RuntimeError):
+    """A running container cannot be restarted with different settings."""
 
 
 class ContainerOwnershipError(RuntimeError):
@@ -260,23 +260,66 @@ class MCPToolManager:
             ready = False
         return ready
 
+    async def _require_matching_launch(self, container, command, environment, volumes) -> None:
+        # Resolve the defaults of the immutable image that created this
+        # container. A mutable tag may now refer to a different image.
+        image = await asyncio.to_thread(self.docker_client.images.get, container.attrs["Image"])
+        defaults = image.attrs["Config"]
+        actual = container.attrs["Config"]
+        requested_env = {item.split("=", 1)[0]: item for item in defaults.get("Env") or ()}
+        for item in format_environment(environment):
+            key, equals, _ = item.partition("=")
+            if equals:
+                requested_env[key] = item
+            else:
+                requested_env.pop(key, None)
+        if (
+            (actual.get("Cmd") or []) != (command or defaults.get("Cmd") or [])
+            or sorted(actual.get("Env") or ()) != sorted(requested_env.values())
+            or sorted(container.attrs["HostConfig"].get("Binds") or ()) != sorted(convert_volume_binds(volumes))
+        ):
+            raise ContainerLaunchConflict(
+                f"Container {container.name} is running with different launch settings. "
+                "Unload it before loading it with new settings."
+            )
+
     @_serialize_container_lifecycle
-    async def start_tool_container(self, image_name: str, container_name: str = None, command: List[str] = None, environment: Dict[str, str] = None, volumes: Dict[str, Dict[str, str]] = None) -> str:
+    async def start_tool_container(self, image_name: str, container_name: str = None, command: List[str] = None, environment: Dict[str, str] = None, volumes: Dict[str, Dict[str, str]] = None, *, withdraw: Callable[[], None] | None = None) -> str:
         """Starts a Docker container for an MCP tool. Returns the container name."""
         image_name = normalize_image_ref(image_name)
         if not container_name:
             container_name = container_name_for_image(image_name, self.owner_did)
-        # Retire the old transport before Docker restarts/replaces its process.
-        # A failed healthcheck must not leave an earlier connection published.
-        await self._drop_connection(container_name)
+        if isinstance(command, str):
+            command = split_command(command)
+        elif command is not None:
+            command = list(command)
+        env = {"PORT": "8000", **(environment or {})}
+        volumes = volumes or {}
 
+        retirement = [(True, lambda: self._drop_connection(container_name))]
+        if withdraw is not None:
+            retirement.insert(0, (False, withdraw))
         try:
             try:
-                container = await asyncio.to_thread(
-                    self.docker_client.containers.get, container_name
-                )
+                container = await asyncio.to_thread(self.docker_client.containers.get, container_name)
+            except NotFound:
+                container = None
+            if container is not None:
                 self._assert_container_owner(container, image_name=image_name)
                 self._retain_container(container_name, container)
+                if container.status == "running":
+                    await self._require_matching_launch(container, command, env, volumes)
+        except ContainerLaunchConflict:
+            raise
+        except BaseException as error:
+            # A refused configuration change leaves the proven connection
+            # intact. An inspection failure cannot establish that proof.
+            await run_cleanup_steps(retirement, failure=error)
+            raise
+
+        await run_cleanup_steps(retirement)
+        try:
+            if container is not None:
                 if container.status == 'running':
                     logger.info(f"Container {container_name} exists and running. Restarting for clean state...")
                     await asyncio.to_thread(container.restart)
@@ -287,7 +330,7 @@ class MCPToolManager:
                     logger.info(f"Container {container_name} exists but not running (status={container.status}). Removing and recreating...")
                     await self._remove_container(container_name, container)
                     self.owned_containers.pop(container_name, None)
-            except NotFound:
+            else:
                 self.owned_containers.pop(container_name, None)
 
             try:
@@ -309,24 +352,31 @@ class MCPToolManager:
                         f"{IMAGE_PULL_TIMEOUT}s"
                     ) from e
 
-            env = environment or {}
-            env.setdefault("PORT", "8000")
-
             logger.info(f"Starting container {container_name} from {image_name}...")
-            container = await asyncio.to_thread(
-                lambda: self.docker_client.containers.create(
+
+            async def create_owned_container():
+                created = await asyncio.to_thread(
+                    self.docker_client.containers.create,
                     image_name,
                     command=command,
                     name=container_name,
                     detach=True,
                     ports={'8000/tcp': (MCP_CONTAINER_BIND_HOST, None)},
                     environment=env,
-                    volumes=volumes or {},
+                    # Only the image and explicitly requested environment
+                    # participate in the launch specification.
+                    use_config_proxy=False,
+                    volumes=volumes,
                     labels={MCP_OWNER_LABEL: self.owner_did, MCP_IMAGE_LABEL: image_name},
                 )
-            )
+                self._retain_container(container_name, created)
+                return created
 
-            self._retain_container(container_name, container)
+            # Docker can finish creation after the caller is cancelled. Keep
+            # the resource lock until that exact result has been retained.
+            creation = asyncio.create_task(create_owned_container(), name="mcp-docker-create")
+            await join_maintenance(creation, "Docker MCP container creation")
+            container = creation.result()
             await asyncio.to_thread(container.start)
             await self._wait_for_container_ready(container_name, port=8000)
             await asyncio.to_thread(container.reload)

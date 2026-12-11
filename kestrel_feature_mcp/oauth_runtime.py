@@ -26,7 +26,7 @@ from .oauth_credentials import OAuthConnectionCredential
 from .oauth_grants import OAuthGrantRejected, OAuthGrantStore, OAuthRefreshPending
 from .oauth_policy import AdditionalScopeApprovalRequired, ClientIdentity, GrantRejected, TaskObservationBlocked
 from .oauth_refresh import OAuthRefresher
-from .remote import remote_name_for_url, remote_owner
+from .remote import RemoteMCPError, remote_name_for_url, remote_owner
 from .tool_contract import MCPToolContractSnapshot
 
 
@@ -432,10 +432,10 @@ class OAuthRuntime:
                 check()
                 await store.revoke_local(snapshot)
                 check()
-                await self.feature._forget_server(name)
-                check()
-                if await self.feature._read_server_delta(name) is not None:
-                    raise GrantRejected('OAuth enablement removal was not acknowledged')
+                try:
+                    await self.feature._forget_server(name)
+                except RemoteMCPError as error:
+                    raise GrantRejected('OAuth enablement removal was not acknowledged') from error
                 check()
                 self._resource_rejections.pop(name, None)
             steps = [(True, forget)]

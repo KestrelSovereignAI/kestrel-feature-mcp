@@ -548,7 +548,18 @@ selectors and image references reject surrounding whitespace before routing.
 
 Container creation is recorded before Docker starts the process, so a rejected
 command still leaves an identifiable resource that unload can reclaim. Resource
-configuration transitions are serialized per container; a slow load does not
+reload checks the running container's command, environment, and mounts before
+restarting it. Unload the container before loading different settings. Native
+containers take their environment from the image and explicit launch settings.
+They do not inherit the local Docker client's proxy configuration.
+
+`!mcp-list` includes saved connections whose runtime is unavailable. Use the
+exact listed identifier with `!mcp-unload`, including when a catalog rename or
+change makes an old selector point elsewhere. Unload reports confirmed saved
+configuration removal and runtime retirement separately. A saved OAuth grant
+is managed through the authenticated MCP connection panel.
+
+Resource configuration transitions are serialized per container; a slow load does not
 block another container's unload. Model-facing handles use the image reference,
 while resource ownership keeps the full DID-bound identifier. Ordinary MCP tool calls
 remain concurrent and hold no configuration lock.
