@@ -187,6 +187,23 @@ jobs:
           "$RUNNER_TEMP/mcp-apps-install/bin/python" -I tests/packaging/sandbox_container.py
         timeout-minutes: 5
 
+  docker-connectors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: build-check
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - name: Install the public native dependency set
+        run: uv sync --locked --extra test --python 3.14
+      - name: Verify launch conflict and durable unload against Docker and Core
+        run: >-
+          uv run --no-sync python -m pytest tests/integration/test_mcp_tools_e2e.py -q
+          -k 'running_container_rejects_changed_launch_settings or container_unload_reports_store_and_runtime_outcomes
+          or test_agents_with_the_same_image or new_manager_restores or docker_start_rejection'
+
   apps-native-browser:
     runs-on: ubuntu-latest
     timeout-minutes: 20

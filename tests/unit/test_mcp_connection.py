@@ -412,7 +412,9 @@ def container_manager(url, *, image="image"):
     container.status = "running"
     container.ports = {"8000/tcp": [{"HostPort": port}]}
     container.labels = {"io.kestrel.mcp.agent-did": "did:test:manager", "io.kestrel.mcp.image": image}
+    container.attrs = {"Image": "fixture-id", "Config": {"Env": ["PORT=8000"]}, "HostConfig": {}}
     docker_client = MagicMock()
+    docker_client.images.get.return_value.attrs = {"Config": {}}
     docker_client.containers.get.return_value = container
     def removed(**kwargs):
         from docker.errors import NotFound

@@ -5,6 +5,7 @@ recorded; the registry uses Core and the tests verify persist/forget/restore wir
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 from types import SimpleNamespace
 
@@ -14,6 +15,57 @@ import kestrel_feature_mcp.feature as feat_mod
 from kestrel_feature_mcp.feature import MCPAgent
 from kestrel_sdk.tools.result import ToolResult
 from tests.unit.test_mcp_core_registry import CoreRegistryHost
+
+
+@asynccontextmanager
+async def core_enablement_agent(tmp_path, monkeypatch, did):
+    from kestrel_sovereign.a2a.stores.unified.feature_enablement_store import FeatureEnablementStore
+    from kestrel_sovereign.kestrel_agent import KestrelAgent
+    from kestrel_sovereign.llm.service import LLMService
+    from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
+
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    store_path = str(tmp_path / "enablement.db")
+    agent = KestrelAgent(did=did, storage_path=str(tmp_path / "agent.db"),
+        allowed_features=set(), sync_enabled=False, llm_service=LLMService(agent_data_dir=tmp_path))
+    backend = SQLiteBackend(store_path)
+    try:
+        await backend.connect()
+        store = FeatureEnablementStore(backend)
+        await store.initialize()
+        agent._feature_enablement_store = store
+        yield agent, backend
+    finally:
+        await backend.close()
+        await agent.llm_service.close()
+
+
+@pytest.mark.parametrize("mode", ["container", "gateway", "remote"])
+async def test_saved_only_mcp_connection_can_be_listed_and_removed(tmp_path, monkeypatch, mode):
+    from kestrel_sovereign.a2a.stores.unified.feature_enablement_store import FeatureEnablementStore
+    from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
+
+    name = "mcp-remote-obsolete" if mode == "remote" else "obsolete-connector"
+    async with core_enablement_agent(tmp_path, monkeypatch, "did:test:saved-only") as (agent, _backend):
+        await agent.persist_feature_enablement("mcp_server", name, "enabled", metadata={
+            "mode": mode, "old_configuration": "must-not-appear-in-inventory",
+        })
+        feature = MCPAgent(agent)
+        inventory = await feature.list_tools()
+        assert name in inventory.confirmation
+        assert "must-not-appear-in-inventory" not in str(inventory.to_dict())
+        removed = await feature.unload_tool(name)
+        assert removed.status.name == "OK", removed.to_dict()
+        assert removed.data["configuration_removed"] is True
+        assert not removed.data["stopped"]
+        assert (await feature.unload_tool(name)).status.name == "ERROR"
+
+    reopened = SQLiteBackend(str(tmp_path / "enablement.db"))
+    try:
+        await reopened.connect()
+        assert await FeatureEnablementStore(reopened).get_deltas(agent.did, "mcp_server") == []
+    finally:
+        await reopened.close()
 
 
 def _host(*, with_persistence=True):
@@ -49,10 +101,13 @@ class TestPersistHelpers:
 
     @pytest.mark.asyncio
     async def test_forget_server_clears_delta(self):
-        host = _host()
+        from tests.unit.test_remote_mcp import RegistryHost
+
+        host = RegistryHost()
+        await host.persist_feature_enablement("mcp_server", "fetch", "enabled", actor="test", metadata=None)
         feat = _feature(host)
-        await feat._forget_server("fetch")
-        host.clear_feature_enablement.assert_awaited_once_with("mcp_server", "fetch")
+        assert await feat._forget_server("fetch")
+        assert not await feat._forget_server("fetch")
 
     @pytest.mark.asyncio
     async def test_no_persistence_support_is_noop(self):
@@ -186,44 +241,44 @@ class TestGatewayStopDisables:
     @pytest.mark.asyncio
     async def test_stop_clears_gateway_persistence(self):
         # stop = explicit disable: forget gateway-mode servers, leave containers.
-        host = _host()
-        host.get_enablement_deltas = AsyncMock(return_value=[
-            {"name": "fetch", "state": "enabled", "metadata": {"mode": "gateway"}},
-            {"name": "time", "state": "enabled", "metadata": {"mode": "gateway"}},
-            {"name": "c1", "state": "enabled", "metadata": {"mode": "container"}},
-        ])
+        from tests.unit.test_remote_mcp import RegistryHost
+
+        host = RegistryHost()
+        for name, mode in [("fetch", "gateway"), ("time", "gateway"), ("c1", "container")]:
+            await host.persist_feature_enablement("mcp_server", name, "enabled", actor="test", metadata={"mode": mode})
         gw = MagicMock()
         gw.is_connected = True
         gw.stop = AsyncMock()
         feat = _feature(host, gateway=gw)
         res = await feat.gateway_stop()
         assert res.status.name == "OK"
-        forgot = {c.args[1] for c in host.clear_feature_enablement.await_args_list}
-        assert forgot == {"fetch", "time"}  # container c1 left intact
+        assert set(res.data["removed_saved_connections"]) == {"fetch", "time"}
+        assert set(host.saved) == {"c1"}
 
     @pytest.mark.asyncio
     async def test_stop_clears_even_when_not_connected(self):
         # The off switch must work when the gateway isn't currently connected
         # (Docker absent, crash, or stale deltas) — else auto-restore is stuck on.
-        host = _host()
-        host.get_enablement_deltas = AsyncMock(return_value=[
-            {"name": "fetch", "state": "enabled", "metadata": {"mode": "gateway"}},
-        ])
+        from tests.unit.test_remote_mcp import RegistryHost
+
+        host = RegistryHost()
+        await host.persist_feature_enablement("mcp_server", "fetch", "enabled", actor="test", metadata={"mode": "gateway"})
         feat = _feature(host, gateway=None)  # not connected
         res = await feat.gateway_stop()
-        assert res.status.name == "OK" and "not running" in res.confirmation
-        host.clear_feature_enablement.assert_awaited_once_with("mcp_server", "fetch")
+        assert res.status.name == "OK" and res.data["configuration_removed"] and not res.data["stopped"]
+        assert not host.saved
 
 
 class TestUnloadForgets:
     @pytest.mark.asyncio
     async def test_unload_clears_persistence(self):
-        host = _host()
-        manager = MagicMock()
-        manager.stop_tool = AsyncMock()
-        feat = _feature(host, manager=manager)
-        await feat.unload_tool("mcp_fetch_abc")
-        host.clear_feature_enablement.assert_awaited_once_with("mcp_server", "mcp_fetch_abc")
+        from tests.unit.test_remote_mcp import RegistryHost
+
+        host = RegistryHost()
+        await host.persist_feature_enablement("mcp_server", "mcp_fetch_abc", "enabled", actor="test", metadata=None)
+        feat = _feature(host)
+        assert (await feat.unload_tool("mcp_fetch_abc")).data["configuration_removed"]
+        assert not host.saved
 
 
 @pytest.mark.asyncio
@@ -286,9 +341,9 @@ async def test_gateway_reconcile_requires_the_complete_saved_server_set():
     host.saved["old"] = {"name": "old", "state": "enabled", "metadata": {"mode": "gateway"}}
     host.clear_feature_enablement = AsyncMock()
     feature = _feature(host)
-    with pytest.raises(RemoteMCPError, match="requested gateway server set"):
+    with pytest.raises(RemoteMCPError, match="did not remove saved MCP enablement"):
         await feature._reconcile_gateway_persistence(["time"])
-    assert set(host.saved) == {"old", "time"}
+    assert set(host.saved) == {"old"}
 
 
 @pytest.mark.asyncio

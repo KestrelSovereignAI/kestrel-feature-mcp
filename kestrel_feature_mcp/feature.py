@@ -363,30 +363,52 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         await self._require_saved_configuration(name, state, metadata)
         return True
 
-    async def _forget_server(self, name: str) -> None:
-        """Drop an MCP server's persisted enablement (explicit removal)."""
-        if not self._supports_enablement_persistence():
-            return
+    async def _forget_server(self, name: str) -> bool:
+        """Confirm removal of an existing saved row, including no-op stores."""
+        if not self._supports_enablement_persistence() or await self._read_server_delta(name) is None:
+            return False
         await self.agent.clear_feature_enablement("mcp_server", name)
+        if await self._read_server_delta(name) is not None:
+            raise RemoteMCPError("Host did not remove saved MCP enablement; it could restore after restart")
+        return True
 
-    async def _forget_all_gateway_servers(self) -> None:
-        """Clear every persisted gateway-mode server (explicit gateway disable).
+    async def _remove_configuration_and_runtime(self, names, retire, data: dict, *, withdraw=None) -> ToolResult | None:
+        """Report both halves of unload and attempt retirement even if saving fails."""
+        removed = []
+        data.update(configuration_removed=False, stopped=False)
 
-        ``gateway_stop`` is the off switch — symmetric with container unload — so
-        it must clear persistence; otherwise a stop followed by restart would
-        re-start the gateway and "off" would be impossible. Container deltas are
-        left untouched.
-        """
-        if not self._supports_enablement_persistence():
-            return
+        async def forget(name):
+            if await self._forget_server(name):
+                removed.append(name)
+
+        async def forget_all():
+            selected = names
+            if selected is None:  # Explicitly stopping the whole gateway.
+                rows = await self.agent.get_enablement_deltas("mcp_server")
+                selected = [row["name"] for row in rows if (row.get("metadata") or {}).get("mode") == "gateway"]
+            await run_cleanup_steps([(True, lambda name=name: forget(name)) for name in selected])
+
+        async def stop():
+            data["stopped"] = await retire()
+
+        steps = []
+        if withdraw is not None:
+            steps.append((False, withdraw))
+        if self._supports_enablement_persistence():
+            steps.append((True, forget_all))
+        steps.append((True, stop))
+        error_message = None
         try:
-            prior = await self.agent.get_enablement_deltas("mcp_server")
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Could not read MCP servers to clear on stop: %s", e)
-            return
-        for d in prior:
-            if (d.get("metadata") or {}).get("mode") == "gateway":
-                await self._forget_server(d["name"])
+            await run_cleanup_steps(steps)
+        except Exception as error:
+            error_message = connection_error_message(error)
+        data["configuration_removed"] = bool(removed)
+        data["removed_saved_connections"] = removed
+        if error_message is not None:
+            runtime = "confirmed" if data["stopped"] else "unconfirmed"
+            return ToolResult.failed(f"MCP unload did not complete: {error_message}. "
+                                     f"Runtime retirement {runtime}. Removed {len(removed)} saved connection(s).", data=data)
+        return None
 
     async def _reconcile_gateway_persistence(self, server_list) -> bool:
         """Make persisted gateway servers reflect EXACTLY ``server_list``.
@@ -504,9 +526,10 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         generation = self._lifecycle_generation
         try:
             self._require_open(generation)
+            self._require_governed_host()
             route, target = await self._resolve_load_route(server)
             self._require_open(generation)
-        except MCPFeatureClosingError as error:
+        except (MCPFeatureClosingError, MCPHostCapabilityError) as error:
             return ToolResult.failed(str(error))
         if route == "remote":
             if args is not None:
@@ -652,43 +675,44 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
             if (record is not None and record.credential is not None
                     or saved is not None and (saved.get('metadata') or {}).get('auth') == 'oauth'):
                 return ToolResult.failed("Use the authenticated MCP connection panel to disconnect this OAuth grant")
-            retained = False
-            try:
-                if record is not None:
-                    record.tools = None
-                unmounted = self._unmount_tools(remote_owner(name))
-                await self._forget_server(name)
-                if self._supports_enablement_persistence():
-                    retained = await self._read_server_delta(name) is not None
-            finally:
+            if record is not None:
+                record.tools = None
+            async def retire():
                 await self._retire_remote(name)
-            if retained:
-                return ToolResult.failed(
-                    "Remote connection closed, but the host did not remove its saved enablement; "
-                    "it could reconnect after restart. Repair the store and unload it again.",
-                    data={"connection": name, "unmounted": unmounted},
-                )
-            if record is None:
-                return ToolResult.failed(f"No remote MCP server named '{name}' is loaded.",
-                                         data={"connection": name, "unmounted": unmounted})
-            return ToolResult.ok(f"Disconnected {record.endpoint.url}",
-                                 data={"connection": name, "unmounted": unmounted})
+                return record is not None
+
+            try:
+                unmounted = self._unmount_tools(remote_owner(name))
+            except BaseException as error:
+                await run_cleanup_steps([(True, retire)], failure=error)
+                raise
+            data = {"connection": name, "unmounted": unmounted}
+            failure = await self._remove_configuration_and_runtime([name], retire, data)
+            if failure is not None:
+                return failure
+            if record is not None:
+                return ToolResult.ok(f"Disconnected {record.endpoint.url}", data=data)
+            if data["configuration_removed"]:
+                return ToolResult.ok(f"Removed saved remote MCP connection {name}.", data=data)
+            return ToolResult.failed(f"No remote MCP server named '{name}' is loaded.", data=data)
 
     @_serialize_docker_operation(starts=True)
     async def _load_via_container(self, image_name: str, args: List[str] = None) -> ToolResult:
         """Per-container load path for native-HTTP MCP images."""
-        from .manager import container_name_for_image
+        from .manager import ContainerLaunchConflict, container_name_for_image
 
         if not await self._ensure_container_manager():
             return ToolResult.failed("MCP tools are not available (Docker not accessible)")
         requested_name = container_name_for_image(image_name, self.manager.owner_did)
-        self._unmount_tools(_container_owner(requested_name))
+        owner = _container_owner(requested_name)
         failure_context = {"container": requested_name, "image": image_name}
         published = False
         persistent = False
+        conflict = False
         try:
             container_name = await self.manager.start_tool_container(
                 image_name, container_name=requested_name, command=args,
+                withdraw=lambda: self._unmount_tools(owner),
             )
             self._require_open()
             tools = await self.manager.connect_to_tool(container_name)
@@ -701,7 +725,6 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 if t.get("container") == container_name
             ]
             tool_names = [tool.name for tool in tools]
-            owner = _container_owner(container_name)
             # Persist so this container is auto-restored on restart.
             persistent = await self._persist_server(
                 container_name, "enabled",
@@ -733,6 +756,9 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 + mount_note,
                 data=data,
             )
+        except ContainerLaunchConflict as e:
+            conflict = True
+            return ToolResult.failed(str(e), data=failure_context)
         except (TimeoutError, RuntimeError, ValueError) as e:
             logger.error(f"Failed to load tool {image_name}: {e}")
             return ToolResult.failed(_load_failure_message(f"Failed to load MCP tool: {connection_error_message(e)}", persistent), data=failure_context)
@@ -741,8 +767,8 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
             return ToolResult.failed(_load_failure_message(f"Failed to load MCP tool: {connection_error_message(e)}", persistent), data=failure_context)
 
         finally:
-            if not published:
-                self._unmount_tools(_container_owner(requested_name))
+            if not published and not conflict:
+                self._unmount_tools(owner)
 
     async def _retire_gateway(self):
         """Retire an owned gateway even when its MCP transport already died."""
@@ -849,7 +875,7 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
 
     @tool(
         name="mcp_list_servers",
-        description="List all running MCP servers and their tools.",
+        description="List live MCP servers and their tools, and show saved connection IDs.",
         category=ToolCategory.SYSTEM,
         command_prefix="!mcp-list"
     )
@@ -891,6 +917,36 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                     count = record["tool_count"] if record["catalog_ready"] else "unknown"
                     state = "connected" if record["connected"] else "disconnected"
                     response += f"- [{record[field]}] {state}, {count} tool(s)\n"
+        if self._supports_enablement_persistence():
+            try:
+                rows = await self.agent.get_enablement_deltas("mcp_server")
+            except DatabaseError:
+                return ToolResult.partial(response, "Saved MCP configurations could not be read.", data=data)
+            active = {r["container"] for r in containers if r["connected"] and r["catalog_ready"]}
+            active.update(r["connection"] for r in remotes if r["connected"] and r["catalog_ready"])
+            gateway = self.gateway_manager
+            if gateway is not None and gateway.is_connected:
+                active.update(gateway.gateway.requested_servers)
+            saved = []
+            for row in rows:
+                name = row["name"]
+                metadata = row.get("metadata") or {}
+                mode = metadata.get("mode")
+                if mode == "remote" and metadata.get("auth") == "oauth":
+                    continue  # Principal-bound configurations belong in the authenticated panel.
+                if mode not in ("container", "gateway", "remote"):
+                    mode = "unknown"
+                if row["state"] != "enabled":
+                    status = "disabled"
+                elif name in active:
+                    status = "connected"
+                else:
+                    status = "saved but unavailable"
+                saved.append({"connection": name, "mode": mode, "status": status})
+            data["saved"] = saved
+            if saved:
+                response += "\nSaved MCP connections:\n"
+                response += "".join(f"- [{row['connection']}] {row['mode']}, {row['status']}\n" for row in saved)
         if any(not record["connected"] or not record["catalog_ready"] for record in containers + remotes):
             return ToolResult.partial(response, "An owned MCP connection is not ready for tool calls.", data=data)
         return ToolResult.ok(response, data=data)
@@ -922,66 +978,60 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
 
     @_serialize_docker_operation(starts=False)
     async def _unload_docker(self, container_name: str) -> ToolResult:
-        if self.manager is None and self.gateway_manager is None:
-            return ToolResult.failed("MCP tools are not available (Docker not accessible)")
         owned = self.manager.owned_containers if self.manager is not None else {}
 
         # Resolve the same image-to-resource identity used by load, and only
         # select records this manager actually owns. Exact identifiers win.
         if container_name not in owned:
-            gwm = self.gateway_manager
-            if len(owned) or (gwm is not None and gwm.is_connected):
+            gateway = self.gateway_manager
+            enabled = getattr(getattr(gateway, "gateway", None), "requested_servers", set())
+            if container_name in enabled:
+                return await self._unload_via_gateway(container_name)
+            saved = None
+            read_error = None
+            if self._supports_enablement_persistence():
+                try:
+                    saved = await self._read_server_delta(container_name)
+                except (DatabaseError, RemoteMCPError) as error:
+                    read_error = error
+            if saved is not None and (saved.get("metadata") or {}).get("mode") == "remote":
+                return await self._unload_remote(container_name)
+            if saved is None and (owned or enabled):
                 route, resolved = await self._resolve_load_route(container_name)
-                if route == "container" and len(owned):
+                if route == "gateway" and resolved in enabled:
+                    return await self._unload_via_gateway(resolved)
+                if owned:
                     from .manager import container_name_for_image
 
-                    candidate = container_name_for_image(resolved, self.manager.owner_did)
+                    image = resolved if route == "container" else container_name
+                    candidate = container_name_for_image(image, self.manager.owner_did)
                     if candidate in owned:
+                        if route == "gateway":
+                            return ToolResult.failed(
+                                f"{container_name} now selects a gateway server. "
+                                f"Unload the existing Docker container by its exact ID {candidate}.",
+                                data={"container": candidate},
+                            )
                         container_name = candidate
+            if read_error is not None and container_name not in owned:
+                return ToolResult.failed(f"Could not check saved MCP enablement: {connection_error_message(read_error)}")
 
-                gwm = self.gateway_manager
-                if container_name not in owned and gwm is not None and gwm.is_connected:
-                    enabled = getattr(getattr(gwm, "gateway", None), "requested_servers", set())
-                    gw_name = resolved if route == "gateway" else None
-                    target = container_name if container_name in enabled else gw_name if gw_name in enabled else None
-                    if target is not None:
-                        return await self._unload_via_gateway(target)
+        data = {"container": container_name, "unmounted": 0}
 
-        if self.manager is None:
-            return ToolResult.failed(f"No MCP server named '{container_name}' is loaded.")
+        def withdraw():
+            data["unmounted"] = self._unmount_tools(_container_owner(container_name))
 
-        # Withdraw callable handles and desired configuration before teardown;
-        # a failed close must never advertise a destroyed container's tools.
-        unmounted = self._unmount_tools(_container_owner(container_name))
-        await self._forget_server(container_name)
-        try:
-            stopped = await self.manager.stop_tool(container_name)
-            if not stopped:
-                # Nothing was loaded under that name — report the no-op
-                # honestly instead of a confident "Unloaded" (#9, finding #4).
-                # Persistence/mount cleanup still ran in case stale state
-                # lingered, so note whether that removed anything.
-                cleanup = (
-                    f" (cleared {unmounted} stale mounted tool(s))"
-                    if unmounted else ""
-                )
-                return ToolResult.failed(
-                    f"No MCP server named '{container_name}' is loaded; "
-                    f"nothing to unload{cleanup}.",
-                    data={"container": container_name, "stopped": False,
-                          "unmounted": unmounted},
-                )
-            return ToolResult.ok(
-                f"Unloaded {container_name}",
-                data={"container": container_name, "stopped": True,
-                      "unmounted": unmounted},
-            )
-        except ValueError as e:
-            logger.error(f"Tool not found: {container_name}")
-            return ToolResult.failed(f"Failed to unload tool: {connection_error_message(e)}")
-        except Exception as e:
-            logger.error(f"Failed to unload tool {container_name}: {e}", exc_info=True)
-            return ToolResult.failed(f"Failed to unload tool: {connection_error_message(e)}")
+        async def retire():
+            return container_name in owned and await self.manager.stop_tool(container_name)
+
+        failure = await self._remove_configuration_and_runtime([container_name], retire, data, withdraw=withdraw)
+        if failure is not None:
+            return failure
+        if data["stopped"]:
+            return ToolResult.ok(f"Unloaded {container_name}", data=data)
+        if data["configuration_removed"]:
+            return ToolResult.ok(f"Removed saved MCP connection {container_name}.", data=data)
+        return ToolResult.failed(f"No MCP server named '{container_name}' is loaded; nothing to unload.", data=data)
 
     async def _unload_via_gateway(self, server_name: str) -> ToolResult:
         """Disable a gateway-loaded server (inverse of _load_via_gateway).
@@ -992,34 +1042,31 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         auto-restored.
         """
         gwm = self.gateway_manager
-        try:
-            remaining = [
-                s for s in gwm.gateway.requested_servers if s != server_name
-            ]
-            if remaining:
-                rejection = await self._reject_unknown_servers(remaining)
-                if rejection is not None:
-                    return rejection
-            self._unmount_tools(_GATEWAY_OWNER)
-            await self._forget_server(server_name)
+        remaining = sorted(gwm.gateway.requested_servers - {server_name})
+        if remaining:
+            rejection = await self._reject_unknown_servers(remaining)
+            if rejection is not None:
+                return rejection
+        data = {"server": server_name, "via": "gateway", "remaining": remaining, "mounted": 0}
+
+        async def retire():
             if remaining:
                 await gwm.disable_server(server_name)
-                mounted = self._mount_gateway_tools()
+                data["mounted"] = self._mount_gateway_tools()
             else:
-                # Last server — tear the gateway down rather than leave an empty
-                # one running, and drop the aggregate mount.
                 await self._retire_gateway()
-                mounted = 0
-            return ToolResult.ok(
-                f"Unloaded {server_name} (gateway). "
-                + (f"{len(remaining)} server(s) still loaded; {mounted} tool(s) mounted."
-                   if remaining else "Gateway stopped (no servers remaining)."),
-                data={"server": server_name, "via": "gateway",
-                      "remaining": remaining, "mounted": mounted},
-            )
-        except Exception as e:
-            logger.error(f"Failed to unload gateway server {server_name}: {e}", exc_info=True)
-            return ToolResult.failed(f"Failed to unload {server_name}: {connection_error_message(e)}")
+            return True
+
+        failure = await self._remove_configuration_and_runtime(
+            [server_name], retire, data, withdraw=lambda: self._unmount_tools(_GATEWAY_OWNER),
+        )
+        if failure is not None:
+            return failure
+        return ToolResult.ok(
+            f"Unloaded {server_name} (gateway). "
+            + (f"{len(remaining)} server(s) still loaded; {data['mounted']} tool(s) mounted."
+               if remaining else "Gateway stopped (no servers remaining)."), data=data,
+        )
 
     def _get_official_registry(self) -> "OfficialRegistryClient":
         """Construct only on an official request, never during tool introspection."""
@@ -1327,22 +1374,21 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
     @_serialize_docker_operation(starts=False)
     async def gateway_stop(self) -> ToolResult:
         """Stop the Docker MCP Gateway."""
-        # stop = explicit disable: clear persisted gateway servers FIRST and
-        # unconditionally, so auto-restore can be turned off even when the
-        # gateway isn't currently connected (Docker absent at restore, a crash,
-        # or deltas left from a prior run). Otherwise "off" would be impossible.
-        await self._forget_all_gateway_servers()
-
         had_owner = self.gateway_manager is not None
-        try:
+
+        async def retire():
             await self._retire_gateway()
-            return ToolResult.ok("Gateway stopped." if had_owner else "Gateway is not running.")
-        except asyncio.CancelledError:
-            logger.info("Gateway stop cancelled")
-            raise
-        except Exception as e:
-            logger.error(f"Failed to stop gateway: {e}", exc_info=True)
-            return ToolResult.failed(f"Failed to stop gateway: {connection_error_message(e)}")
+            return had_owner
+
+        data = {}
+        failure = await self._remove_configuration_and_runtime(None, retire, data)
+        if failure is not None:
+            return failure
+        if had_owner:
+            return ToolResult.ok("Gateway stopped.", data=data)
+        if data["configuration_removed"]:
+            return ToolResult.ok("Removed saved gateway connections.", data=data)
+        return ToolResult.ok("Gateway is not running.", data=data)
 
     @tool(
         name="mcp_gateway_tools",

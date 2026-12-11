@@ -141,12 +141,14 @@ async def test_unowned_image_alias_preserves_the_requested_identifier():
         owner_did="did:test:owner", owned_containers={"another-owned-resource": {}},
         stop_tool=AsyncMock(return_value=False),
     )
-    feature = _feature(manager=manager)
-    feature._forget_server = AsyncMock()
+    from tests.unit.test_remote_mcp import RegistryHost
+
+    feature = _feature(RegistryHost(), manager=manager)
+    feature._forget_server = AsyncMock(return_value=False)
     result = await feature.unload_tool("acme/not-loaded")
     assert result.status is ToolResultStatus.ERROR
     assert result.data["container"] == "acme/not-loaded"
-    manager.stop_tool.assert_awaited_once_with("acme/not-loaded")
+    manager.stop_tool.assert_not_awaited()
     feature._forget_server.assert_awaited_once_with("acme/not-loaded")
     assert manager.owned_containers == {"another-owned-resource": {}}
 
@@ -202,6 +204,7 @@ async def test_a_gateway_selector_cannot_select_a_same_named_owned_image(mcp_htt
 async def test_saved_container_mode_never_reenters_environment_dependent_routing(mcp_http_server):
     image = "time:latest"
     feature, manager, name = _native_container_feature(mcp_http_server, image)
+    manager.docker_client.containers.get.return_value.attrs["Config"]["Cmd"] = ["serve"]
     feature.agent.get_enablement_deltas = AsyncMock(return_value=[{
         "name": name, "state": "enabled",
         "metadata": {"mode": "container", "image": image, "args": ["serve"]},
@@ -431,6 +434,7 @@ class TestMounting:
         owner = _container_owner("mcp_fetch_123")
         host.registered[owner] = ["x"]
         manager = MagicMock()
+        manager.owned_containers = {"mcp_fetch_123": {}}
         manager.stop_tool = AsyncMock(return_value=True)
         feat = _feature(host, manager=manager)
         res = await feat.unload_tool("mcp_fetch_123")
@@ -443,6 +447,7 @@ class TestMounting:
         no-op and must report failure, not a confident 'Unloaded'."""
         host = _FakeHost()
         manager = MagicMock()
+        manager.owned_containers = {}
         manager.stop_tool = AsyncMock(return_value=False)
         feat = _feature(host, manager=manager)
         res = await feat.unload_tool("mcp-gateway-that-isnt-loaded")
@@ -560,10 +565,13 @@ async def test_shutdown_attempts_every_resource_and_propagates_cleanup_errors():
 
 @pytest.mark.asyncio
 async def test_failed_container_unload_unpublishes_and_forgets_before_stopping():
-    host = _FakeHost()
+    from tests.unit.test_remote_mcp import RegistryHost
+
+    host = RegistryHost()
     owner = _container_owner("mcp_failed")
     host.registered[owner] = ["stale"]
     manager = MagicMock()
+    manager.owned_containers = {"mcp_failed": {}}
     feature = _feature(host, manager=manager)
     feature._forget_server = AsyncMock()
 
@@ -618,21 +626,11 @@ async def test_failed_gateway_reconfiguration_unpublishes_tools(operation, monke
 @pytest.mark.parametrize("mcp_http_server", [{"discover_delay": 0}], indirect=True)
 @pytest.mark.parametrize("failure", ["healthcheck", "handshake"])
 async def test_failed_container_reload_withdraws_handles_and_retires_the_old_owner(mcp_http_server, failure, monkeypatch):
-    from urllib.parse import urlsplit
-    from kestrel_feature_mcp.manager import MCPToolManager, container_name_for_image
-
     monkeypatch.setattr("kestrel_feature_mcp.manager.SESSION_CONNECT_TIMEOUT_SHORT", 0.5)
-    host = _FakeHost()
-    manager = MCPToolManager(owner_did="did:test:manager", docker_client=MagicMock())
-    feature = _feature(host, manager=manager)
-    name = container_name_for_image("acme/native:latest", manager.owner_did)
+    feature, manager, name = _native_container_feature(mcp_http_server, "acme/native:latest")
+    host = feature.agent
     owner = _container_owner(name)
-    container = MagicMock()
-    container.status = "running"
-    container.labels = {"io.kestrel.mcp.agent-did": manager.owner_did, "io.kestrel.mcp.image": "acme/native:latest"}
-    container.ports = {"8000/tcp": [{"HostPort": str(urlsplit(mcp_http_server.url).port)}]}
-    manager.docker_client.containers.get.return_value = container
-    manager._wait_for_container_ready = AsyncMock()
+    container = manager.docker_client.containers.get.return_value
     first = await feature._load_via_container("acme/native:latest")
     assert first.status is ToolResultStatus.OK
     assert host.registered[owner]
