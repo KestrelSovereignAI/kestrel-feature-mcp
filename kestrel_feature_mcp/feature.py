@@ -376,6 +376,7 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
     async def _remove_configuration_and_runtime(self, names, retire, data: dict, *, withdraw=None) -> ToolResult | None:
         """Report both halves of unload and attempt retirement even if saving fails."""
         removed = []
+        runtime = "Runtime retirement unconfirmed."
         data.update(configuration_removed=False, stopped=False)
 
         async def forget(name):
@@ -390,7 +391,9 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
             await run_cleanup_steps([(True, lambda name=name: forget(name)) for name in selected])
 
         async def stop():
+            nonlocal runtime
             data["stopped"] = await retire()
+            runtime = "Runtime retirement confirmed." if data["stopped"] else "No owned runtime to retire."
 
         steps = []
         if withdraw is not None:
@@ -406,9 +409,8 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         data["configuration_removed"] = bool(removed)
         data["removed_saved_connections"] = removed
         if error_message is not None:
-            runtime = "confirmed" if data["stopped"] else "unconfirmed"
-            return ToolResult.failed(f"MCP unload did not complete: {error_message}. "
-                                     f"Runtime retirement {runtime}. Removed {len(removed)} saved connection(s).", data=data)
+            return ToolResult.failed(f"MCP unload did not complete. {error_message}. "
+                                     f"{runtime} Removed {len(removed)} saved connection(s).", data=data)
         return None
 
     async def _reconcile_gateway_persistence(self, server_list) -> bool:
@@ -951,11 +953,10 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 rows = await self.agent.get_enablement_deltas("mcp_server")
             except DatabaseError:
                 return ToolResult.partial(response, "Saved MCP configurations could not be read.", data=data)
-            active = {r["container"] for r in containers if r["connected"] and r["catalog_ready"]}
-            active.update(r["connection"] for r in remotes if r["connected"] and r["catalog_ready"])
+            active = {("container", r["container"]) for r in containers if r["connected"] and r["catalog_ready"]}
+            active.update(("remote", r["connection"]) for r in remotes if r["connected"] and r["catalog_ready"])
             gateway = self.gateway_manager
-            if gateway is not None and gateway.is_connected:
-                active.update(gateway.gateway.requested_servers)
+            gateway_requests = gateway.gateway.requested_servers if gateway is not None and gateway.is_connected else ()
             saved = []
             for row in rows:
                 name = row["name"]
@@ -967,8 +968,10 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                     mode = "unknown"
                 if row["state"] != "enabled":
                     status = "disabled"
-                elif name in active:
+                elif (mode, name) in active:
                     status = "connected"
+                elif mode == "gateway" and name in gateway_requests:
+                    status = "requested by the connected gateway"
                 else:
                     try:
                         if mode == "remote":

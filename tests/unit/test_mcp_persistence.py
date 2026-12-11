@@ -89,6 +89,22 @@ async def test_saved_oauth_grant_requires_the_authenticated_panel(tmp_path, monk
         assert await feature._read_server_delta(name) is not None
 
 
+@pytest.mark.parametrize("gateway_stop", [False, True])
+async def test_saved_only_unload_reports_no_owned_runtime_when_the_store_retains_the_row(tmp_path, monkeypatch, gateway_stop):
+    async with core_enablement_agent(tmp_path, monkeypatch, "did:test:saved-only-failure") as (agent, backend):
+        await agent.persist_feature_enablement("mcp_server", "time", "enabled", metadata={"mode": "gateway"})
+        await backend.execute_script('''
+            CREATE TRIGGER refuse_saved_gateway_delete BEFORE DELETE ON feature_enablement
+            BEGIN SELECT RAISE(IGNORE); END;
+        ''')
+        feature = MCPAgent(agent)
+        result = await feature.gateway_stop() if gateway_stop else await feature.unload_tool("time")
+        assert result.status.name == "ERROR", result.to_dict()
+        assert "No owned runtime to retire" in result.error
+        assert not result.data["configuration_removed"] and not result.data["stopped"]
+        assert await feature._read_server_delta("time") is not None
+
+
 def _host(*, with_persistence=True):
     host = CoreRegistryHost()
     host.did = host.agent_id = "did:test:manager"
@@ -304,30 +320,34 @@ class TestUnloadForgets:
 
 @pytest.mark.asyncio
 async def test_gateway_reports_requests_and_observed_tools_without_invented_readiness(monkeypatch):
-    from types import SimpleNamespace
+    from tests.unit.test_remote_mcp import RegistryHost
 
     monkeypatch.setattr(feat_mod, "check_docker_mcp_available", lambda: True)
     gateway = MagicMock()
+    gateway.is_connected = True
     gateway.start = AsyncMock(return_value=[SimpleNamespace(name="fetch")])
     gateway.gateway = SimpleNamespace(requested_servers={"fetch", "sqlite"})
     monkeypatch.setattr("kestrel_feature_mcp.manager.MCPGatewayManager", lambda *, connection_factory: gateway)
-    feature = _feature(manager=MagicMock())
+    host = RegistryHost()
+    feature = _feature(host)
     feature._reject_unknown_servers = AsyncMock(return_value=None)
     feature._mount_gateway_tools = MagicMock(return_value=1)
-    feature._reconcile_gateway_persistence = AsyncMock()
     result = await feature.gateway_start("fetch,sqlite")
     assert result.data["requested"] == ["fetch", "sqlite"]
     assert result.data["tools"] == ["fetch"]
     assert "enabled" not in result.data and "not_enabled" not in result.data
     assert "Gateway enabled" not in result.confirmation
-    feature._reconcile_gateway_persistence.assert_awaited_once_with(["fetch", "sqlite"])
+    inventory = await feature.list_tools()
+    assert inventory.data["saved"] == [
+        {"connection": name, "mode": "gateway", "status": "requested by the connected gateway"}
+        for name in ("fetch", "sqlite")
+    ]
 
 
 @pytest.mark.asyncio
 async def test_explicit_stop_retires_a_disconnected_gateway_owner():
     gateway = SimpleNamespace(is_connected=False, stop=AsyncMock())
     feature = _feature(manager=MagicMock(), gateway=gateway)
-    feature._forget_all_gateway_servers = AsyncMock()
     feature._unmount_tools = MagicMock()
     await feature.gateway_stop()
     gateway.stop.assert_awaited_once()
