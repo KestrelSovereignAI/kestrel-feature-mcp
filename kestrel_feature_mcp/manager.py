@@ -296,14 +296,17 @@ class MCPToolManager:
             container_name = container_name_for_image(image_name, self.owner_did)
         if isinstance(command, str):
             command = split_command(command)
+        elif command is not None:
+            command = list(command)
         env = {"PORT": "8000", **(environment or {})}
         volumes = volumes or {}
 
+        retirement = [(True, lambda: self._drop_connection(container_name))]
+        if withdraw is not None:
+            retirement.insert(0, (False, withdraw))
         try:
             try:
-                container = await asyncio.to_thread(
-                    self.docker_client.containers.get, container_name
-                )
+                container = await asyncio.to_thread(self.docker_client.containers.get, container_name)
             except NotFound:
                 container = None
             if container is not None:
@@ -311,12 +314,16 @@ class MCPToolManager:
                 self._retain_container(container_name, container)
                 if container.status == "running":
                     await self._require_matching_launch(container, command, env, volumes)
+        except ContainerLaunchConflict:
+            raise
+        except BaseException as error:
+            # A refused configuration change leaves the proven connection
+            # intact. An inspection failure cannot establish that proof.
+            await run_cleanup_steps(retirement, failure=error)
+            raise
 
-            # Reject mismatches before disturbing the existing connection.
-            # Once admitted, retire it before Docker changes the process.
-            if withdraw is not None:
-                withdraw()
-            await self._drop_connection(container_name)
+        await run_cleanup_steps(retirement)
+        try:
             if container is not None:
                 if container.status == 'running':
                     logger.info(f"Container {container_name} exists and running. Restarting for clean state...")
@@ -373,8 +380,6 @@ class MCPToolManager:
             await asyncio.to_thread(container.reload)
             return container_name
 
-        except ContainerLaunchConflict:
-            raise
         except TimeoutError as e:
             logger.error(f"Container {container_name} startup timeout: {e}")
             try:
