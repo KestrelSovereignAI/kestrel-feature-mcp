@@ -54,6 +54,12 @@ async def test_saved_only_mcp_connection_can_be_listed_and_removed(tmp_path, mon
         inventory = await feature.list_tools()
         assert name in inventory.confirmation
         assert "must-not-appear-in-inventory" not in str(inventory.to_dict())
+        [entry] = inventory.data["saved"]
+        assert entry["status"] == {
+            "container": "unavailable: Saved container configuration is missing a valid image reference",
+            "gateway": "saved but unavailable",
+            "remote": "unavailable: Unsupported saved remote authentication or configuration",
+        }[mode]
         removed = await feature.unload_tool(name)
         assert removed.status.name == "OK", removed.to_dict()
         assert removed.data["configuration_removed"] is True

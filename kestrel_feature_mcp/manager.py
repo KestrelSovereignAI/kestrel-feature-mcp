@@ -28,11 +28,11 @@ from requests.exceptions import RequestException
 
 from .connection import (
     MCPConnection, MCP_CONNECTION_ERRORS, ConnectionLifecycleGate,
-    bind_tool_caller, connection_digest, connection_lifecycle, describe_tools,
+    bind_tool_caller, connection_lifecycle, describe_tools,
     require_owner_did as _require_owner_did,
 )
-from .images import normalize_image_ref
-from ._lifecycle import run_cleanup_steps
+from .images import container_name_for_image, normalize_image_ref
+from ._lifecycle import join_maintenance, run_cleanup_steps
 
 from .constants import (
     SESSION_CONNECT_TIMEOUT_SHORT,
@@ -74,11 +74,6 @@ MCP_IMAGE_LABEL = "io.kestrel.mcp.image"
 
 class ContainerLaunchConflict(RuntimeError):
     """A running container cannot be restarted with different settings."""
-
-
-def container_name_for_image(image_name: str, owner_did: str) -> str:
-    """Stable resource identity shared by load, restore and manager startup."""
-    return f"mcp-{connection_digest(normalize_image_ref(image_name), owner_did)}"
 
 
 class ContainerOwnershipError(RuntimeError):
@@ -358,8 +353,10 @@ class MCPToolManager:
                     ) from e
 
             logger.info(f"Starting container {container_name} from {image_name}...")
-            container = await asyncio.to_thread(
-                lambda: self.docker_client.containers.create(
+
+            async def create_owned_container():
+                created = await asyncio.to_thread(
+                    self.docker_client.containers.create,
                     image_name,
                     command=command,
                     name=container_name,
@@ -372,9 +369,14 @@ class MCPToolManager:
                     volumes=volumes,
                     labels={MCP_OWNER_LABEL: self.owner_did, MCP_IMAGE_LABEL: image_name},
                 )
-            )
+                self._retain_container(container_name, created)
+                return created
 
-            self._retain_container(container_name, container)
+            # Docker can finish creation after the caller is cancelled. Keep
+            # the resource lock until that exact result has been retained.
+            creation = asyncio.create_task(create_owned_container(), name="mcp-docker-create")
+            await join_maintenance(creation, "Docker MCP container creation")
+            container = creation.result()
             await asyncio.to_thread(container.start)
             await self._wait_for_container_ready(container_name, port=8000)
             await asyncio.to_thread(container.reload)

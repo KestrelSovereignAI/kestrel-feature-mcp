@@ -27,7 +27,7 @@ from .dynamic_tools import build_wrappers
 from .apps_execution import RegisteredAppTool
 from .host_configuration import MCPHostFeatureMixin
 from ._lifecycle import MCPFeatureClosingError, run_cleanup_steps
-from .images import normalize_image_ref
+from .images import container_name_for_image, normalize_image_ref
 from .registry import (
     get_registry,
     MCPRegistry,
@@ -72,6 +72,7 @@ def _serialize_docker_operation(*, starts: bool):
                 async with self._docker_operations:
                     if starts:
                         self._require_open(generation)
+                        self._require_governed_host()
                     return await method(self, *args, **kwargs)
             except (MCPFeatureClosingError, MCPHostCapabilityError) as error:
                 return ToolResult.failed(str(error))
@@ -562,6 +563,34 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         if saved is None or saved["state"] != state or saved.get("metadata") != metadata:
             raise RemoteMCPError("Host did not retain MCP enablement; initialize its durable store")
 
+    @staticmethod
+    def _require_remote_identity(url: str, name: str, owner_did: str, principal_id: str | None = None) -> None:
+        if remote_name_for_url(url, owner_did, principal_id=principal_id) != name:
+            raise RemoteMCPError("Stored MCP connection identifier does not match this agent and endpoint")
+
+    def _saved_remote_endpoint(self, saved: dict) -> str:
+        metadata = saved.get("metadata") or {}
+        if metadata.get("auth") != "none" or set(metadata) - {"mode", "url", "auth"}:
+            raise RemoteMCPError("Unsupported saved remote authentication or configuration")
+        endpoint = metadata.get("url")
+        invalid = _selector_failure(endpoint)
+        if invalid is not None:
+            raise RemoteMCPError(invalid.error)
+        self._require_remote_identity(endpoint, saved["name"], self._connection_owner_did())
+        return endpoint
+
+    @staticmethod
+    def _saved_container_image(saved: dict, owner_did: str) -> str:
+        image = (saved.get("metadata") or {}).get("image")
+        if _selector_failure(image) is not None:
+            raise ValueError("Saved container configuration is missing a valid image reference")
+        if saved["name"] != container_name_for_image(image, owner_did):
+            raise ValueError(
+                "Stored MCP connection identifier does not match this agent's ownership. "
+                "Remove that saved connection and reconnect it explicitly."
+            )
+        return image
+
     async def _load_remote_connection(self, url: str, expected_name: str | None, *, credential=None,
                                       tool_allowlist: frozenset[str] | None = None) -> ToolResult:
         generation = self._lifecycle_generation
@@ -574,8 +603,8 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
             raise RemoteMCPError("Remote MCP endpoints must not contain URL fragments")
         owner_did = self._connection_owner_did()
         principal_id = None if credential is None else credential.principal_id
-        if expected_name is not None and remote_name_for_url(url, owner_did, principal_id=principal_id) != expected_name:
-            raise RemoteMCPError("Stored MCP connection identifier does not match this agent's ownership")
+        if expected_name is not None:
+            self._require_remote_identity(url, expected_name, owner_did, principal_id)
         async with asyncio.timeout(SESSION_CONNECT_TIMEOUT_DEFAULT):
             endpoint = await assert_safe_url(url, allowed_schemes=("https",))
         name = remote_name_for_url(endpoint.url, owner_did, principal_id=principal_id)
@@ -699,7 +728,7 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
     @_serialize_docker_operation(starts=True)
     async def _load_via_container(self, image_name: str, args: List[str] = None) -> ToolResult:
         """Per-container load path for native-HTTP MCP images."""
-        from .manager import ContainerLaunchConflict, container_name_for_image
+        from .manager import ContainerLaunchConflict
 
         if not await self._ensure_container_manager():
             return ToolResult.failed("MCP tools are not available (Docker not accessible)")
@@ -941,7 +970,18 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 elif name in active:
                     status = "connected"
                 else:
-                    status = "saved but unavailable"
+                    try:
+                        if mode == "remote":
+                            self._saved_remote_endpoint(row)
+                        elif mode == "container":
+                            owner = self.manager.owner_did if self.manager else self._connection_owner_did()
+                            self._saved_container_image(row, owner)
+                        elif mode == "unknown":
+                            raise ValueError("Unsupported saved MCP transport")
+                    except (RemoteMCPError, ValueError) as error:
+                        status = f"unavailable: {error}"
+                    else:
+                        status = "saved but unavailable"
                 saved.append({"connection": name, "mode": mode, "status": status})
             data["saved"] = saved
             if saved:
@@ -1001,8 +1041,6 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 if route == "gateway" and resolved in enabled:
                     return await self._unload_via_gateway(resolved)
                 if owned:
-                    from .manager import container_name_for_image
-
                     image = resolved if route == "container" else container_name
                     candidate = container_name_for_image(image, self.manager.owner_did)
                     if candidate in owned:
@@ -1528,12 +1566,13 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 # A saved grant is dormant metadata. Only its freshly
                 # authenticated principal may connect, decrypt or refresh it.
                 continue
-            if (metadata.get("auth") != "none"
-                    or set(metadata) - {"mode", "url", "auth"}):
-                logger.error("Refusing unsupported authentication/configuration for remote MCP %s", saved["name"])
+            try:
+                endpoint = self._saved_remote_endpoint(saved)
+            except RemoteMCPError as error:
+                logger.error("Failed to restore remote MCP %s: %s", saved["name"], error)
                 continue
             try:
-                result = await self._load_via_remote(metadata.get("url"), expected_name=saved["name"])
+                result = await self._load_via_remote(endpoint, expected_name=saved["name"])
                 _report_restore_result(f"remote MCP {saved['name']}", result)
             except* DatabaseError as errors:
                 logger.error("Failed to restore remote MCP %s: %s",
@@ -1559,22 +1598,12 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
             return
 
         for d in containers:
-            image = (d.get("metadata") or {}).get("image")
-            if not image:
-                continue
             try:
-                from .manager import container_name_for_image
-
-                expected_name = container_name_for_image(image, self.manager.owner_did)
-                if d["name"] != expected_name:
-                    raise ValueError(
-                        "Stored MCP connection identifier does not match this agent's ownership. "
-                        "Remove that saved connection and reconnect it explicitly."
-                    )
+                image = self._saved_container_image(d, self.manager.owner_did)
                 result = await self._load_via_container(image, (d.get("metadata") or {}).get("args"))
                 _report_restore_result(f"MCP container from image {image}", result)
             except Exception as e:  # noqa: BLE001
-                logger.warning("Failed to restore MCP container %s: %s", image, e)
+                logger.warning("Failed to restore MCP container %s: %s", d["name"], e)
 
     async def shutdown(self):
         """Attempt every owned cleanup, then propagate any cleanup failure."""

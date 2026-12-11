@@ -202,7 +202,7 @@ jobs:
         run: >-
           uv run --no-sync python -m pytest tests/integration/test_mcp_tools_e2e.py -q
           -k 'running_container_rejects_changed_launch_settings or container_unload_reports_store_and_runtime_outcomes
-          or test_agents_with_the_same_image or new_manager_restores or docker_start_rejection'
+          or test_agents_with_the_same_image or new_manager_restores or docker_start_rejection or cancelled_create_retains'
 
   apps-native-browser:
     runs-on: ubuntu-latest

@@ -12,6 +12,7 @@ import os
 import tempfile
 import shutil
 from pathlib import Path
+from threading import Event
 import logging
 from contextlib import AsyncExitStack, asynccontextmanager, closing
 import uuid
@@ -213,6 +214,54 @@ async def test_container_unload_reports_store_and_runtime_outcomes(build_test_im
         assert not manager.owned_containers
         with pytest.raises(NotFound):
             await asyncio.to_thread(manager.docker_client.containers.get, original.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.docker
+@pytest.mark.timeout(60)
+async def test_cancelled_create_retains_the_original_docker_resource(build_test_image, monkeypatch):
+    from docker.errors import NotFound
+    from kestrel_feature_mcp.manager import container_name_for_image
+
+    owner = f"did:test:cancel-create-{uuid.uuid4().hex}"
+    async with _owned_manager(owner) as manager:
+        client = manager.docker_client
+        name = container_name_for_image(build_test_image, owner)
+        create = client.api.create_container
+        created = Event()
+        acknowledge = Event()
+        original = None
+
+        def delayed_create(*args, **kwargs):
+            nonlocal original
+            receipt = create(*args, **kwargs)
+            original = client.containers.get(receipt["Id"])
+            created.set()
+            assert acknowledge.wait(timeout=10)
+            return receipt
+
+        monkeypatch.setattr(client.api, "create_container", delayed_create)
+        loading = asyncio.create_task(manager.start_tool_container(build_test_image))
+        try:
+            assert await asyncio.to_thread(created.wait, 10)
+            loading.cancel()
+            await asyncio.sleep(0)
+            assert not loading.done(), "caller left before retaining the original Docker resource"
+            acknowledge.set()
+            with pytest.raises(asyncio.CancelledError):
+                await loading
+            assert manager.owned_containers[name]["container"].id == original.id
+            assert await manager.stop_tool(name)
+            with pytest.raises(NotFound):
+                await asyncio.to_thread(client.containers.get, original.id)
+        finally:
+            acknowledge.set()
+            await asyncio.gather(loading, return_exceptions=True)
+            if original is not None and name not in manager.owned_containers:
+                try:
+                    await asyncio.to_thread(original.remove, force=True)
+                except NotFound:
+                    pass
 
 
 @pytest.mark.asyncio

@@ -200,6 +200,20 @@ async def test_a_gateway_selector_cannot_select_a_same_named_owned_image(mcp_htt
         await feature.shutdown()
 
 
+async def test_catalog_drift_directs_unload_to_the_exact_owned_container_id(mcp_http_server):
+    feature, manager, name = _native_container_feature(mcp_http_server, "time:latest")
+    try:
+        assert (await feature._load_via_container("time:latest")).status is ToolResultStatus.OK
+        result = await feature.unload_tool("time")
+        assert result.status is ToolResultStatus.ERROR
+        assert name in result.error and result.data["container"] == name
+        assert manager.owned_containers[name]["connection"].is_connected
+        assert (await feature.unload_tool(name)).status is ToolResultStatus.OK
+        assert not manager.owned_containers
+    finally:
+        await feature.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_saved_container_mode_never_reenters_environment_dependent_routing(mcp_http_server):
     image = "time:latest"
