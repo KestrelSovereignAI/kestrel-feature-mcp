@@ -20,7 +20,7 @@ from kestrel_sdk.tools.result import ToolResult, ToolResultStatus
 from kestrel_sdk.security.exceptions import SSRFError
 from kestrel_sdk.security.outbound import assert_safe_url
 from kestrel_sdk.storage.database import DatabaseError
-from .connection import MCPConnection, MCP_CONNECTION_ERRORS, bind_tool_caller, connection_lifecycle, require_owner_did
+from .connection import MCPConnection, MCP_CONNECTION_ERRORS, MCPPeerNegotiationError, bind_tool_caller, connection_lifecycle, require_owner_did
 from .constants import SESSION_CONNECT_TIMEOUT_DEFAULT
 from .remote import RemoteMCPServer, RemoteMCPError, connection_error_message, remote_name_for_url, remote_owner
 from .local import LOCAL_PREFIX, LocalMCPError, LocalMCPServer, read_local_profile
@@ -56,7 +56,7 @@ class MCPHostCapabilityError(RemoteMCPError):
 
 
 _REMOTE_LOAD_ERRORS = MCP_CONNECTION_ERRORS + (
-    SSRFError, ValueError, RemoteMCPError, MCPFeatureClosingError,
+    SSRFError, ValueError, RemoteMCPError, MCPFeatureClosingError, MCPPeerNegotiationError,
 )
 
 

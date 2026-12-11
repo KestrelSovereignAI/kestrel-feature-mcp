@@ -39,6 +39,24 @@ server.run()
 """
 
 
+UNSUPPORTED_PEER = """
+import json
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        response = {"result": {"protocolVersion": "1900-01-01",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "unsupported-peer", "version": "1"}}}
+    else:
+        response = {"error": {"code": -32601, "message": "Method not found"}}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], **response}), flush=True)
+"""
+
+
 @pytest.fixture
 def local_profile(tmp_path, monkeypatch):
     path = tmp_path / "profiles.json"
@@ -54,6 +72,20 @@ def local_profile(tmp_path, monkeypatch):
         return tmp_path
 
     return configure
+
+
+async def test_unsupported_protocol_is_a_local_load_failure(local_profile):
+    directory = local_profile()
+    (directory / "peer.py").write_text(UNSUPPORTED_PEER, encoding="utf-8")
+    host = RegistryHost("did:test:local")
+    feature = MCPAgent(host)
+    try:
+        result = await feature.load_tool("local:fixture")
+        assert result.status is ToolResultStatus.ERROR, result.to_dict()
+        assert "unsupported protocol revision" in result.error
+        assert not host.registered and not feature._local_connections
+    finally:
+        await feature.shutdown()
 
 
 async def test_local_profile_mounts_only_approved_tools_and_unloads(local_profile):
