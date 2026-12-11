@@ -21,7 +21,8 @@ from tests.http_peers import serve_http
 async def mrtr_peer(tmp_path):
     peer = SimpleNamespace(rounds=defaultdict(list), wire=[], effects=[], first=asyncio.Event(),
         release=asyncio.Event(), states=['opaque/Δ\r\nstate', ''], delay=0, failure=None, invalid_result=None,
-        requested_inputs=None, input_state='private-input-state', hold=False, infinite=False, state_for=lambda key, state: state)
+        requested_inputs=None, input_state='private-input-state', hold=False, infinite=False, state_for=lambda key, state: state,
+        empty_map_after_state=None)
 
     async def list_tools(ctx, params):
         return types.ListToolsResult(tools=[types.Tool(name='work', input_schema={'type': 'object'})])
@@ -69,16 +70,20 @@ async def mrtr_peer(tmp_path):
         pending = None
         async def write(message):
             nonlocal pending
-            invalid = (peer.invalid_result and body and json.loads(body).get('method')
-                in {'tools/call', 'resources/read'})
-            if not invalid:
+            request = json.loads(body) if body else {}
+            test_response = request.get('method') in {'tools/call', 'resources/read'} and (
+                peer.invalid_result or (peer.empty_map_after_state is not None
+                    and request['params'].get('requestState') == peer.empty_map_after_state))
+            if not test_response:
                 return await send(message)
             if message['type'] == 'http.response.start':
                 pending = message
                 return
             assert message['type'] == 'http.response.body' and not message.get('more_body')
             wire = json.loads(message['body'])
-            wire['result'] = {'resultType': 'input_required', 'inputRequests': {}}
+            wire['result'] = {'resultType': 'input_required'}
+            if peer.invalid_result != 'missing-fields':
+                wire['result']['inputRequests'] = {}
             if peer.invalid_result == 'malformed-state':
                 wire['result']['requestState'] = {'private': 'opaque-wire-secret'}
             rewritten = json.dumps(wire).encode()
@@ -437,7 +442,7 @@ async def test_owner_lost_after_terminal_response_never_returns_native_result(mr
 
 
 @pytest.mark.parametrize('kind', ['tool', 'resource'])
-@pytest.mark.parametrize('shape', ['empty-map-without-state', 'malformed-state'])
+@pytest.mark.parametrize('shape', ['missing-fields', 'malformed-state'])
 async def test_native_sdk_invalid_intermediate_is_unknown_and_not_echoed_or_leaked(mrtr_peer, kind, shape):
     import traceback
     mrtr_peer.invalid_result = shape
@@ -450,5 +455,35 @@ async def test_native_sdk_invalid_intermediate_is_unknown_and_not_echoed_or_leak
         assert 'opaque-wire-secret' not in str(caught.value)
         if kind == 'resource':
             assert 'opaque-wire-secret' not in ''.join(traceback.format_exception(caught.value))
+    finally:
+        await connection.close()
+
+
+def _sdk_accepts_empty_input_map():
+    from pydantic import ValidationError
+
+    try:
+        types.InputRequiredResult.model_validate({'resultType': 'input_required', 'inputRequests': {}})
+    except ValidationError:
+        return False
+    return True
+
+
+@pytest.mark.xfail(not _sdk_accepts_empty_input_map(), strict=True,
+    reason='The public MCP SDK still rejects empty input maps without state. See #49.')
+@pytest.mark.parametrize('kind', ['tool', 'resource'])
+async def test_empty_input_map_retry_drops_the_previous_request_state(mrtr_peer, kind):
+    mrtr_peer.empty_map_after_state = mrtr_peer.states[0]
+    connection = MCPConnection(mrtr_peer.url)
+    try:
+        await connection.connect()
+        assert (await invoke(connection, kind)).result_type == 'complete'
+        method = 'tools/call' if kind == 'tool' else 'resources/read'
+        calls = [message for _, message in mrtr_peer.wire if message['method'] == method]
+        assert len(calls) == len({message['id'] for message in calls}) == 3
+        assert 'requestState' not in calls[0]['params']
+        assert calls[1]['params']['requestState'] == mrtr_peer.states[0]
+        assert 'requestState' not in calls[2]['params']
+        assert all('inputResponses' not in call['params'] for call in calls)
     finally:
         await connection.close()

@@ -163,12 +163,25 @@ jobs:
         run: npm run build --prefix web -- --check
       - name: Verify standalone service and build failures
         run: npm run test:node --prefix web
-      - name: Install Chromium and browser system dependencies
-        run: npm exec --prefix web -- playwright install --with-deps chromium
-        timeout-minutes: 20
       - name: Verify actual browser isolation and native Apps protocol
-        run: npm test --prefix web
-        timeout-minutes: 5
+        run: |
+          browser_context="$RUNNER_TEMP/mcp-web-browser"
+          mkdir "$browser_context"
+          git archive HEAD web | tar -x -C "$browser_context"
+          cat > "$browser_context/Dockerfile" <<'DOCKERFILE'
+          ARG PLAYWRIGHT_IMAGE
+          FROM ${PLAYWRIGHT_IMAGE}
+          WORKDIR /work/web
+          COPY web/ ./
+          RUN npm ci --no-audit --no-fund
+          CMD ["npm", "test"]
+          DOCKERFILE
+          browser_base=$(node -p 'require("./tests/browser/runtime.json").image')
+          docker build --build-arg "PLAYWRIGHT_IMAGE=$browser_base" \
+            --iidfile "$RUNNER_TEMP/mcp-web-image" "$browser_context"
+          docker run --rm --init --network none --cap-drop ALL \
+            --security-opt no-new-privileges "$(cat "$RUNNER_TEMP/mcp-web-image")"
+        timeout-minutes: 10
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       - name: Build and normally install the feature wheel
@@ -281,7 +294,9 @@ jobs:
               tar -x -C "$task_tests"
             cd "$task_tests"
             python -c 'from mcp import types; assert hasattr(types.Request, "normalize_cache_ttl")'
-            python -m pytest -q --runxfail tests/unit/test_tasks_native_peer.py::test_sdk_preserves_task_retention_on_the_wire
+            python -m pytest -q --runxfail \
+              tests/unit/test_tasks_native_peer.py::test_sdk_preserves_task_retention_on_the_wire \
+              tests/unit/test_mrtr_native.py::test_empty_input_map_retry_drops_the_previous_request_state
           fi
           python -c "
           from kestrel_feature_mcp import MCPAgent, get_registry
