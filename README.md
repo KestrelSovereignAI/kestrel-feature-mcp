@@ -424,8 +424,9 @@ An isolated browser container verifies installed files against both wheels, call
 from an MCP App, retains a Task, restarts the host, refreshes the saved grant,
 and calls the App tool and reads the original Task result. The authorization
 server and MCP server are owned HTTPS test peers. The check installs the
-[Tasks SDK wheels](requirements/mcp-tasks-sdk.txt) and retains the package wheel
-digests and browser result as a workflow artifact.
+[Kestrel MCP SDK wheels](requirements/mcp-tasks-sdk.txt), checks that tool and
+resource retries drop stale request state, and retains the wheel digests and
+browser result as a workflow artifact.
 
 To gate a Core release, check out this repository at a reviewed commit and run
 `.github/actions/release-mcp-check` from that checkout with `candidate: core`.
@@ -436,7 +437,7 @@ Run the same check locally with both wheel paths and a working Docker daemon:
 ```sh
 uv run --locked python tests/browser/run_native.py \
   --core-wheel /path/to/kestrel_sovereign-0.66.21-py3-none-any.whl \
-  --feature-wheel /path/to/kestrel_feature_mcp-0.28.1-py3-none-any.whl \
+  --feature-wheel /path/to/kestrel_feature_mcp-0.28.3-py3-none-any.whl \
   --output /tmp/kestrel-mcp-release-check
 ```
 
@@ -503,9 +504,10 @@ requests); zero disables them. `KESTREL_MCP_STATE_ONLY_BACKOFF_INITIAL` and
 exponential pacing. Low-level calls without an original host authority check
 do not continue. The SDK's automatic input loop stays disabled. Nonempty input
 requests require the governed input host described below; without it they are
-refused without fulfillment. MCP SDK 2.3 rejects an empty `inputRequests` map
-without `requestState`; that response fails without retry, rather than bypassing
-the native validator. This is a documented SDK limitation, not full conformance.
+refused without fulfillment. The [Kestrel MCP SDK wheels](requirements/mcp-tasks-sdk.txt)
+accept an empty `inputRequests` map without `requestState`. The retry omits
+`requestState`, even when an earlier round supplied it. The stock MCP SDK 2.3.0
+rejects that response at native validation.
 See the [MRTR specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)
 and [public SDK manual loop](https://py.sdk.modelcontextprotocol.io/handlers/multi-round-trip/).
 Managed container and gateway HTTP connections also ignore environment proxies,
@@ -658,11 +660,11 @@ native execution completed but result storage or delivery failed.
 
 Durable MCP Tasks can be enabled for governed OAuth tool calls on the published
 Tasks schema. Install the matched `mcp` and `mcp-types` wheels from the
-[Kestrel MCP SDK release](https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/tag/kestrel-mcp-2.3.1.dev19-ttl1)
+[Kestrel MCP SDK release](https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/tag/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1)
 in the same Python environment as Core and the MCP Feature.
 
 ```sh
-uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-feature-mcp/v0.28.1/requirements/mcp-tasks-sdk.txt
+uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-feature-mcp/v0.28.3/requirements/mcp-tasks-sdk.txt
 ```
 
 Enable the Inputs and OAuth hosts and set `tasks` to `true` in the MCP Feature

@@ -281,7 +281,9 @@ jobs:
               tar -x -C "$task_tests"
             cd "$task_tests"
             python -c 'from mcp import types; assert hasattr(types.Request, "normalize_cache_ttl")'
-            python -m pytest -q --runxfail tests/unit/test_tasks_native_peer.py::test_sdk_preserves_task_retention_on_the_wire
+            python -m pytest -q --runxfail \
+              tests/unit/test_tasks_native_peer.py::test_sdk_preserves_task_retention_on_the_wire \
+              tests/unit/test_mrtr_native.py::test_empty_input_map_retry_drops_the_previous_request_state
           fi
           python -c "
           from kestrel_feature_mcp import MCPAgent, get_registry
