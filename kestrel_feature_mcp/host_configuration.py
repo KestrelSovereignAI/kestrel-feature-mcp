@@ -26,6 +26,7 @@ from .task_runtime import TaskSettings, MCPTaskRuntime
 
 
 MCP_OAUTH_CORE_MINIMUM = Version('0.66.19')
+MCP_TASK_CORE_MINIMUM = Version('0.66.21')
 logger = logging.getLogger(__name__)
 
 
@@ -55,6 +56,9 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             raise TypeError('MCP Tasks require the Task retention fix in the Kestrel MCP SDK release')
         if self._task_wait is None or not callable(getattr(self.agent, 'create_mcp_task_host', None)):
             raise TypeError("MCP Tasks require Core's durable Task host and wait provider")
+        if getattr(self.agent, 'supports_mcp_task_maintenance_admission', None) is not True:
+            raise TypeError(f'MCP Tasks require Core {MCP_TASK_CORE_MINIMUM} or newer '
+                'with withdrawable Task maintenance admission')
 
     def _require_tasks_ready(self):
         owner = self._task_maintenance
@@ -89,9 +93,7 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             self._task_runtime = runtime
             async def maintain():
                 try:
-                    while True:
-                        await asyncio.sleep(settings.maintenance_seconds)
-                        await runtime.maintain(observe=settings.observe)
+                    await runtime.run_maintenance(settings)
                 finally:
                     host.withdraw()
             self._task_maintenance = asyncio.create_task(maintain(), context=contextvars.Context(),
@@ -103,11 +105,11 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
 
     def _withdraw_tasks(self):
         host = self._task_host
-        maintenance = self._task_maintenance
+        runtime = self._task_runtime
         if host is not None:
             host.withdraw()
-        if maintenance is not None and not maintenance.done() and not maintenance.cancelling():
-            maintenance.cancel()
+        if runtime is not None:
+            runtime.stop_maintenance()
 
     async def _close_tasks(self):
         host = self._task_host
@@ -245,13 +247,19 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             raise
 
     async def _close_inputs(self):
-        await self._close_tasks()
-        host = self._input_host
-        if host is None:
-            return
-        await host.close()
-        if host.retired:
-            self._input_host = self._input_runtime = None
+        async def close_input():
+            # A failed Task close can still retire that host. Keep the Input
+            # owner only while an original Task owner still depends on it.
+            host = self._input_host
+            if host is None or self._task_host is not None:
+                return
+            try:
+                await host.close()
+            finally:
+                if host.retired:
+                    self._input_host = self._input_runtime = None
+
+        await run_cleanup_steps([(True, self._close_tasks), (True, close_input)])
 
     def _require_oauth_host_contract(self):
         if (getattr(self.agent, 'supports_mcp_oauth_host', None) is not True
