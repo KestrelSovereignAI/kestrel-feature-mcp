@@ -179,7 +179,7 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
                     and inputs == self._input_settings and tasks_enabled == self._tasks_enabled):
                 await self._start_configured_hosts()
                 return
-            if (self._remote_connections or self.gateway_manager is not None
+            if (self._remote_connections or self._local_connections or self.gateway_manager is not None
                     or self.manager is not None and self.manager.owned_containers
                     or self._oauth_runtime is not None and self._oauth_runtime.has_owners):
                 raise ResourceConflict('Unload MCP connections and authorization operations before changing host configuration')

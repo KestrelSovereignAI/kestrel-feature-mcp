@@ -1,4 +1,4 @@
-"""Lifecycle owner for the official MCP client's Streamable HTTP connections."""
+"""Lifecycle owner for the official MCP client's HTTP and stdio connections."""
 
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from pydantic import TypeAdapter, ValidationError
 from mcp.shared.exceptions import MCPError
 from mcp.client import InputRequiredRoundsExceededError
-from mcp import Client, types
+from mcp import Client, StdioServerParameters, types
+from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from kestrel_sdk.security.outbound import ValidatedOutboundURL, pinned_httpx2_async_transport
 from kestrel_sdk.resources import ResourceError, ResourceOutcomeUnknown, ResourceUnsupported, observed_outcome_unknown
@@ -280,6 +281,7 @@ class MCPConnection:
         self,
         url: str | ValidatedOutboundURL,
         *,
+        stdio: StdioServerParameters | None = None,
         headers: Mapping[str, str] | None = None,
         auth: httpx2.Auth | None = None,
         connect_timeout: float = SESSION_CONNECT_TIMEOUT_DEFAULT,
@@ -307,6 +309,10 @@ class MCPConnection:
         self._state_only_backoff_max = state_only_backoff_max
         self._outbound = url if isinstance(url, ValidatedOutboundURL) else None
         self.url = url.url if self._outbound is not None else url
+        if stdio is not None and (not isinstance(stdio, StdioServerParameters)
+                                  or self._outbound is not None or headers is not None or auth is not None):
+            raise ValueError("Stdio MCP connections require process parameters without HTTP options")
+        self._stdio = stdio
         self._response_budget = MCPResponseBudget(response_max_bytes)
         request_headers = httpx2.Headers(headers)
         request_headers["Accept-Encoding"] = identity_accept_encoding(request_headers.get("accept-encoding"))
@@ -384,21 +390,24 @@ class MCPConnection:
     async def _run(self) -> None:
         try:
             async with _ConnectionResources(self._close_timeout) as resources:
-                http_client = await resources.enter_async_context(httpx2.AsyncClient(
-                    headers=self._headers,
-                    auth=self._auth,
-                    # Socket acquisition/writes are bounded; SDK/host deadlines
-                    # own reads and pagination. Resource exit also has a whole
-                    # deadline, including a handshake peer's session DELETE.
-                    timeout=httpx2.Timeout(self._connect_timeout, read=None),
-                    follow_redirects=False,
-                    trust_env=False,
-                    event_hooks={"response": [self._response_budget]},
-                    transport=(pinned_httpx2_async_transport(self._outbound)
-                               if self._outbound is not None else None),
-                ))
-                transport = streamable_http_client(self.url, http_client=http_client,
-                    max_sse_event_size=self._response_budget.max_bytes)
+                if self._stdio is not None:
+                    transport = stdio_client(self._stdio)
+                else:
+                    http_client = await resources.enter_async_context(httpx2.AsyncClient(
+                        headers=self._headers,
+                        auth=self._auth,
+                        # Socket acquisition/writes are bounded; SDK/host deadlines
+                        # own reads and pagination. Resource exit also has a whole
+                        # deadline, including a handshake peer's session DELETE.
+                        timeout=httpx2.Timeout(self._connect_timeout, read=None),
+                        follow_redirects=False,
+                        trust_env=False,
+                        event_hooks={"response": [self._response_budget]},
+                        transport=(pinned_httpx2_async_transport(self._outbound)
+                                   if self._outbound is not None else None),
+                    ))
+                    transport = streamable_http_client(self.url, http_client=http_client,
+                        max_sse_event_size=self._response_budget.max_bytes)
                 # Client consumes declarative extension descriptors synchronously
                 # at construction. Later metadata changes cannot revoke its ad.
                 tasks_registered = any(extension.identifier == TASKS_EXTENSION_ID
@@ -610,7 +619,7 @@ class MCPConnection:
                 self.require_incarnation(incarnation)
                 return result
         except (ExceptionGroup, *MCP_REQUEST_ERRORS) as error:
-            self._retire_changed_contract(error)
+            self._retire_failed_connection(error)
             if isinstance(error, ExceptionGroup):
                 _, unexpected = error.split(MCP_REQUEST_ERRORS)
                 if unexpected is not None:
@@ -658,7 +667,7 @@ class MCPConnection:
         except (ExceptionGroup, *MCP_REQUEST_ERRORS) as error:
             if not progress.sent:
                 raise
-            self._retire_changed_contract(error)
+            self._retire_failed_connection(error)
             if isinstance(error, ExceptionGroup):
                 _, unexpected = error.split(MCP_REQUEST_ERRORS)
                 if unexpected is not None:
@@ -670,13 +679,16 @@ class MCPConnection:
                 "Do not replay it without policy approval and an explicit idempotency or safe-repeat guarantee."
             ) from error
 
-    def _retire_changed_contract(self, error: BaseException) -> None:
-        """Withdraw an admitted catalog when the peer rejects its contract."""
-        def mismatch(candidate: BaseException) -> bool:
-            return isinstance(candidate, MCPError) and candidate.code == types.HEADER_MISMATCH
+    def _retire_failed_connection(self, error: BaseException) -> None:
+        """Invalidate stale contracts and sessions whose local peer closed."""
+        def invalid_session(candidate: BaseException) -> bool:
+            return isinstance(candidate, MCPError) and (
+                candidate.code == types.HEADER_MISMATCH
+                or self._stdio is not None and candidate.code == types.CONNECTION_CLOSED
+            )
 
-        if mismatch(error) or (isinstance(error, BaseExceptionGroup)
-                and error.subgroup(mismatch) is not None):
+        if invalid_session(error) or (isinstance(error, BaseExceptionGroup)
+                and error.subgroup(invalid_session) is not None):
             self._incarnation = None
 
     async def close(self, *, failure: BaseException | None = None) -> None:

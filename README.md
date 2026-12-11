@@ -1,6 +1,6 @@
 # kestrel-feature-mcp
 
-Model Context Protocol (MCP) server management and tool bridging for Kestrel Sovereign. Discover servers in the official MCP Registry, Docker's catalog, or the bundled local catalog. Connect to public HTTPS endpoints, Docker MCP gateways and custom container servers through the native MCP client.
+Model Context Protocol (MCP) server management and tool bridging for Kestrel Sovereign. Discover servers in the official MCP Registry, Docker's catalog, or the bundled local catalog. Connect to public HTTPS endpoints, approved local processes, Docker MCP gateways and custom container servers through the native MCP client.
 
 ## Installation
 
@@ -29,13 +29,47 @@ Once installed, the `MCPAgent` feature is automatically discovered by kestrel-so
 
 - `!mcp-gateway-start <servers>` — Start Docker MCP Gateway
 - `!mcp-gateway-stop` — Stop gateway
-- `!mcp-load <HTTPS-URL|catalog-name|image>` — Connect a remote endpoint or load a Docker server
-- `!mcp-unload <connection|HTTPS-URL|container>` — Disconnect a server and remove its saved connection
+- `!mcp-load <HTTPS-URL|local:profile|catalog-name|image>` — Connect an MCP server
+- `!mcp-unload <connection|HTTPS-URL|local:profile|container>` — Disconnect a server
 - `!mcp-list` — List running MCP servers
 - `!mcp-search <query>` — Search official registry server names
 - `!mcp-catalog` — List one page of the official registry
 - `!mcp-info <name>` — Inspect an official namespaced server and version
 - `!mcp-docker-catalog <query>` — Search Docker's catalog
+
+## Local stdio profiles
+
+Set `KESTREL_MCP_LOCAL_PROFILES_FILE` in the host environment to the absolute
+path of a deployment-managed JSON file. Organize profiles by agent DID and
+profile name, for example:
+
+```json
+{
+  "did:example:video-agent": {
+    "scarlet": {
+      "command": "/opt/scarlet/scarlet-engine",
+      "cwd": "/srv/video-workspace",
+      "args": ["mcp", "--project", "prj_review"],
+      "tools": ["project_get", "timeline_get"]
+    }
+  }
+}
+```
+
+Use `!mcp-load local:scarlet` and `!mcp-unload local:scarlet` to manage the
+session. The agent selects the profile by name. The deployment sets the
+executable, arguments, working directory, and exact tool names. Use the optional
+`pass_env` list to pass named variables from the host environment in addition
+to the MCP SDK's default environment. Keep the profile file and executables
+under deployment control. The child runs with the host's OS permissions, so
+use OS isolation or server-side authorization for filesystem and network
+restrictions. A working directory alone provides no access restrictions.
+
+The SDK supervises the process and its tools mount through Kestrel's normal
+permission and effect recording path. Loading fails if any configured tool
+is missing or the registry cannot mount the complete set. Each connection
+lasts for the current feature session. The profile remains available for an
+explicit load after restart.
 
 ## Native Docker Gateway profiles
 

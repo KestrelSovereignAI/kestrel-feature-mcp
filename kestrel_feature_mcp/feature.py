@@ -1,9 +1,9 @@
 """
 MCP Feature Agent - Manages Model Context Protocol (MCP) tools.
 
-This feature connects to public HTTPS endpoints, Docker MCP gateways, and
-custom container servers through the official MCP client. All discovered tools
-mount through the host's governed dynamic-tool registry.
+This feature connects to public HTTPS endpoints, approved local processes,
+Docker MCP gateways, and custom container servers through the official MCP
+client. All discovered tools mount through the host's governed registry.
 """
 
 import asyncio
@@ -20,9 +20,10 @@ from kestrel_sdk.tools.result import ToolResult, ToolResultStatus
 from kestrel_sdk.security.exceptions import SSRFError
 from kestrel_sdk.security.outbound import assert_safe_url
 from kestrel_sdk.storage.database import DatabaseError
-from .connection import MCPConnection, MCP_CONNECTION_ERRORS, bind_tool_caller, connection_lifecycle, require_owner_did
+from .connection import MCPConnection, MCP_CONNECTION_ERRORS, MCPPeerNegotiationError, bind_tool_caller, connection_lifecycle, require_owner_did
 from .constants import SESSION_CONNECT_TIMEOUT_DEFAULT
 from .remote import RemoteMCPServer, RemoteMCPError, connection_error_message, remote_name_for_url, remote_owner
+from .local import LOCAL_PREFIX, LocalMCPError, LocalMCPServer, read_local_profile
 from .dynamic_tools import build_wrappers
 from .apps_execution import RegisteredAppTool
 from .host_configuration import MCPHostFeatureMixin
@@ -55,7 +56,7 @@ class MCPHostCapabilityError(RemoteMCPError):
 
 
 _REMOTE_LOAD_ERRORS = MCP_CONNECTION_ERRORS + (
-    SSRFError, ValueError, RemoteMCPError, MCPFeatureClosingError,
+    SSRFError, ValueError, RemoteMCPError, MCPFeatureClosingError, MCPPeerNegotiationError,
 )
 
 
@@ -165,6 +166,7 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         self.gateway_manager: Optional["MCPGatewayManager"] = None
         self._remote_connections: dict[str, RemoteMCPServer] = {}
         self._remote_lifecycle: dict = {}
+        self._local_connections: dict[str, LocalMCPServer] = {}
         self._docker_initialization = asyncio.Lock()
         self._docker_operations = asyncio.Lock()
         self._lifecycle_transition = asyncio.Lock()
@@ -177,7 +179,7 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
     def tool_description(self) -> str:
         return (
             "Discover MCP servers in the official Registry, Docker and local catalogs; "
-            "load MCP tools from HTTPS endpoints or Docker images, "
+            "load MCP tools from HTTPS endpoints, approved local profiles, or Docker images, "
             "list available tools, call tools on running servers, and unload servers"
         )
 
@@ -485,7 +487,8 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         name="mcp_load_server",
         description=(
             "Load an MCP server by catalog name (e.g. 'time', 'fetch', "
-            "'sequentialthinking'), Docker image, or public HTTPS endpoint. "
+            "'sequentialthinking'), Docker image, public HTTPS endpoint, "
+            "or a host-approved 'local:profile' selector. "
             "Remote endpoints use native Streamable HTTP without Docker."
         ),
         category=ToolCategory.SYSTEM,
@@ -494,13 +497,16 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
     async def load_tool(self, server: str, args: List[str] = None) -> ToolResult:
         """Load an MCP server.
 
-        Routes catalog/stdio servers through the gateway (Streamable HTTP) and
-        native-HTTP images through the per-container path; see _gateway_target.
-        Returns a success message with the available tools.
+        Host-approved local profiles use a stdio process. Other catalog
+        entries and images use Docker, and public endpoints use native HTTPS.
         """
         invalid = _selector_failure(server)
         if invalid is not None:
             return invalid
+        if server.startswith(LOCAL_PREFIX):
+            if args is not None:
+                return ToolResult.failed("Local MCP profiles use host-configured arguments")
+            return await self._load_local(server.removeprefix(LOCAL_PREFIX))
         generation = self._lifecycle_generation
         try:
             self._require_open(generation)
@@ -515,6 +521,62 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         if route == "gateway":
             return await self._load_via_gateway(target)
         return await self._load_via_container(target, args)
+
+    async def _load_local(self, name: str) -> ToolResult:
+        generation = self._lifecycle_generation
+        failure = None
+        try:
+            self._require_open(generation)
+            self._require_governed_host()
+            owner_did = self._connection_owner_did()
+            profile = read_local_profile(name, owner_did)
+            parameters = profile.parameters()
+            identity = LocalMCPServer.identify(name, profile, owner_did)
+            async with self._lifecycle_transition:
+                self._require_open(generation)
+                await self._retire_local(name)
+                endpoint = f"stdio://{name}/{identity}"
+                record = LocalMCPServer(name, identity, self._new_mcp_connection(endpoint, stdio=parameters))
+                self._local_connections[name] = record
+                published = False
+                try:
+                    discovered = await record.connection.connect()
+                    allowed = frozenset(profile.tools)
+                    catalog = [tool for tool in discovered if tool.name in allowed]
+                    if len(catalog) != len(allowed):
+                        raise LocalMCPError("The server did not advertise every tool in its host profile")
+                    self._require_open(generation)
+                    record.tools = catalog
+                    caller = bind_tool_caller(record.connection,
+                        lambda: not self._closing and self._local_connections.get(name) is record
+                        and record.tools is not None, endpoint, tool_names=allowed)
+                    mounted = self._mount_tools(record.owner, f"local_{name}_{identity[-12:]}",
+                                                record.tool_descriptions(), caller)
+                    if mounted != len(catalog):
+                        raise LocalMCPError("The host registry could not mount every tool in the local profile")
+                    published = True
+                    return ToolResult.ok(f"Connected to local MCP profile {name}. Mounted {mounted} tools.",
+                        data={"connection": LOCAL_PREFIX + name, "via": "local", "mounted": mounted,
+                              "tools": [tool.name for tool in catalog], "persistent": False,
+                              "protocol_version": record.connection.protocol_version})
+                finally:
+                    if not published:
+                        await self._retire_local(name)
+        except* _REMOTE_LOAD_ERRORS as errors:
+            failure = connection_error_message(errors)
+        return ToolResult.failed(f"Failed to connect local MCP server: {failure}")
+
+    async def _retire_local(self, name: str) -> int:
+        record = self._local_connections.get(name)
+        if record is None:
+            return 0
+        record.tools = None
+        try:
+            unmounted = self._unmount_tools(record.owner)
+        finally:
+            await record.connection.close()
+        del self._local_connections[name]
+        return unmounted
 
     async def _retire_remote(self, name: str) -> None:
         record = self._remote_connections.get(name)
@@ -878,20 +940,30 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                             "connected": record.connection.is_connected,
                             "protocol_version": record.connection.protocol_version,
                             "tool_count": len(record.tools) if record.tools is not None else None})
+        local = []
+        for name, record in self._local_connections.items():
+            tools.extend(record.tool_descriptions())
+            local.append({"connection": LOCAL_PREFIX + name, "catalog_ready": record.tools is not None,
+                          "connected": record.connection.is_connected,
+                          "protocol_version": record.connection.protocol_version,
+                          "tool_count": len(record.tools) if record.tools is not None else None})
         data = {"tools": tools, "containers": containers, "remotes": remotes}
+        if local:
+            data["local"] = local
         response = "Available MCP Tools:\n" if tools else "No MCP tools loaded.\n"
         for tool in tools:
             identity = tool.get("connection", tool.get("container", "?"))
             response += f"- [{identity}] {tool['name']}: {tool.get('description', '')}\n"
         for title, records, field in (("MCP containers", containers, "container"),
-                                      ("Remote MCP servers", remotes, "connection")):
+                                      ("Remote MCP servers", remotes, "connection"),
+                                      ("Local MCP servers", local, "connection")):
             if records:
                 response += "\n" + title + ":\n"
                 for record in records:
                     count = record["tool_count"] if record["catalog_ready"] else "unknown"
                     state = "connected" if record["connected"] else "disconnected"
                     response += f"- [{record[field]}] {state}, {count} tool(s)\n"
-        if any(not record["connected"] or not record["catalog_ready"] for record in containers + remotes):
+        if any(not record["connected"] or not record["catalog_ready"] for record in containers + remotes + local):
             return ToolResult.partial(response, "An owned MCP connection is not ready for tool calls.", data=data)
         return ToolResult.ok(response, data=data)
 
@@ -910,6 +982,14 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
         invalid = _selector_failure(container_name)
         if invalid is not None:
             return invalid
+        if container_name.startswith(LOCAL_PREFIX):
+            name = container_name.removeprefix(LOCAL_PREFIX)
+            async with self._lifecycle_transition:
+                if name not in self._local_connections:
+                    return ToolResult.failed("No loaded local MCP connection has that profile")
+                unmounted = await self._retire_local(name)
+            return ToolResult.ok(f"Disconnected local MCP profile {name}",
+                                 data={"connection": container_name, "unmounted": unmounted})
         remote = next((name for name, record in self._remote_connections.items()
                        if container_name in (name, record.endpoint.url)), None)
         if remote is not None:
@@ -1581,4 +1661,6 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                     cleanup.push_async_callback(stop_container, name)
             for name in reversed(list(self._remote_connections)):
                 cleanup.push_async_callback(stop_remote, name)
+            for name in reversed(list(self._local_connections)):
+                cleanup.push_async_callback(self._retire_local, name)
             cleanup.push_async_callback(self._retire_gateway)
