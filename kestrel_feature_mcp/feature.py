@@ -366,7 +366,7 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
 
     async def _forget_server(self, name: str) -> bool:
         """Confirm removal of an existing saved row, including no-op stores."""
-        if not self._supports_enablement_persistence() or await self._read_server_delta(name) is None:
+        if await self._read_server_delta(name) is None:
             return False
         await self.agent.clear_feature_enablement("mcp_server", name)
         if await self._read_server_delta(name) is not None:

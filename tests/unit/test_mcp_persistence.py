@@ -74,6 +74,21 @@ async def test_saved_only_mcp_connection_can_be_listed_and_removed(tmp_path, mon
         await reopened.close()
 
 
+async def test_saved_oauth_grant_requires_the_authenticated_panel(tmp_path, monkeypatch):
+    async with core_enablement_agent(tmp_path, monkeypatch, "did:test:private-saved-oauth") as (agent, _backend):
+        name = "mcp-remote-saved-oauth"
+        await agent.persist_feature_enablement("mcp_server", name, "enabled", metadata={
+            "mode": "remote", "auth": "oauth", "url": "https://owned.test/mcp", "grant": "0" * 64,
+        })
+        feature = MCPAgent(agent)
+        inventory = await feature.list_tools()
+        assert inventory.data["saved"] == []
+        assert name not in inventory.confirmation
+        result = await feature.unload_tool(name)
+        assert result.status.name == "ERROR" and "authenticated MCP connection panel" in result.error
+        assert await feature._read_server_delta(name) is not None
+
+
 def _host(*, with_persistence=True):
     host = CoreRegistryHost()
     host.did = host.agent_id = "did:test:manager"
@@ -121,7 +136,7 @@ class TestPersistHelpers:
         assert feat._supports_enablement_persistence() is False
         # must not raise
         await feat._persist_server("fetch", "enabled")
-        await feat._forget_server("fetch")
+        assert (await feat.gateway_stop()).status.name == "OK"
 
 
 class TestGatewayDesiredPersistence:
