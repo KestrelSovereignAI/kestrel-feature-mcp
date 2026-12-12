@@ -84,16 +84,14 @@ def declared_presets(data_dir):
     return [p.model_dump(mode='json') for p in oauth.connector_presets]
 
 
-def sync_presets(agent, data_dir, request, *, check_only):
-    """Apply the boot declaration without writing any other setting back."""
-    from kestrel_sovereign.identity.local_anchor import AgentDIDLookupMode, read_anchor_agent_did_sync
-
+def sync_presets(agent, expected_did_hash, data_dir, request, *, check_only):
+    """Apply the operator declaration to the independently pinned live identity."""
+    if not expected_did_hash:
+        raise RecoveryRefused('expected_agent_required')
+    # Only the serving process owns the live database. Even a read-only
+    # SQLite connection can participate in the shared WAL index.
+    base = agent_route(agent, expected_did_hash, request)
     desired = declared_presets(data_dir)
-    try:
-        did = read_anchor_agent_did_sync(str(data_dir), mode=AgentDIDLookupMode.INSPECTION)
-    except (OSError, RuntimeError, ValueError):
-        raise RecoveryRefused('identity_unavailable') from None
-    base = agent_route(agent, hashlib.sha256(did.encode()).hexdigest(), request)
     path = base + 'mcp/connectors/catalog'
     catalog = request(path)
     if catalog.get('live_presets') is not True:
@@ -127,7 +125,7 @@ def reconcile(target, request, *, check_only):
     return 'renewed' if row.connected else 'recovered'
 
 
-def run(project, profile, *, check_only, presets_agent=None):
+def run(project, profile, *, check_only, presets_agent=None, expected_did_hash=None):
     # Use Core's process- AND connected-socket attestation. A PID file, a
     # loopback port or a health response alone cannot identify the recipient.
     from kestrel_sovereign.cli import _operator_api_keys
@@ -174,8 +172,8 @@ def run(project, profile, *, check_only, presets_agent=None):
         if presets_agent not in local:
             raise RecoveryRefused('not_local')
         try:
-            state = sync_presets(presets_agent, local[presets_agent].resolve_data_dir(project),
-                                 request, check_only=check_only)
+            state = sync_presets(presets_agent, expected_did_hash,
+                                 local[presets_agent].resolve_data_dir(project), request, check_only=check_only)
         except _LocalRequestError:
             raise RecoveryRefused('operator_request_failed') from None
         return {'pid': host.pid, 'presets': state, 'ready': True}
@@ -200,12 +198,15 @@ def main():
     selection.add_argument('--profile', type=Path)
     selection.add_argument('--sync-presets', metavar='AGENT',
                            help="Apply this local agent's declared connector presets live.")
+    parser.add_argument('--did-sha256', help="Expected SHA-256 of the agent DID, required for --sync-presets.")
     parser.add_argument('--check', action='store_true', help='Report only. Never extend a lease.')
     args = parser.parse_args()
+    if args.profile and args.did_sha256 is not None:
+        parser.error('--did-sha256 is only valid with --sync-presets')
     try:
         profile = Profile.model_validate_json(args.profile.read_bytes()) if args.profile else None
         report = run(args.project.resolve(strict=True), profile, check_only=args.check,
-                     presets_agent=args.sync_presets)
+                     presets_agent=args.sync_presets, expected_did_hash=args.did_sha256)
     except RecoveryRefused as error:
         report = {'ready': False, 'error': str(error)}
     except (OSError, ValueError, ImportError):
