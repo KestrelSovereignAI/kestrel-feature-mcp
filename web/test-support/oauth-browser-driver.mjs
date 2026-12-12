@@ -115,6 +115,7 @@ try {
     await page.getByRole('button', { name: 'Connect with saved grant', exact: true }).click();
     expect((await mounted).status()).toBe(200);
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Renew connection', exact: true })).toBeEnabled();
     const name = await page.evaluate(async () => {
         const { default: api } = await import('/js/api.js');
         const value = await api.requestHost('/api/mcp/oauth/connections', {}, true);

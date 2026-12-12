@@ -233,7 +233,7 @@ Core also starts with a fresh registry after a restart. Once you have authorized
 a connector, the optional `kestrel-mcp-recover` command can restore it using
 the same operator account. It never signs in, prompts for consent or calls a tool.
 
-Install the feature in the same environment as Core 0.66.21 or later. This
+Install the feature alongside a [supported Core](#runtime-requirements). This
 command requires a local multi-agent project with a live Core PID record,
 a loopback listener and the original `KESTREL_API_KEY`. The command uses
 Core's process and socket ownership checks before sending that key. Keep the
@@ -274,8 +274,8 @@ kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --profile "$HOME/.kestrel/
 
 Results follow profile order. `recovered` means a dormant connection was
 mounted. `renewed` means the existing registration was current. Healthy
-registrations retain their original bindings on a normal Connect. Refresh
-credentials explicitly when a new connection is needed. Evicted registrations
+registrations retain their original bindings on **Renew connection**. Choose
+**Refresh credentials** to exchange the refresh token and reload the catalog. Evicted registrations
 report dormant. Nonzero exit means at least one target needs attention.
 Inspect the connection status before resolving an unknown exchange or refresh.
 A revoked grant needs new consent. The command never starts that flow.

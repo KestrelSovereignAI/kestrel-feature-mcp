@@ -101,6 +101,7 @@ jobs:
               'kestrel_feature_mcp/catalog.toml',
               'kestrel_feature_mcp/component.yaml',
               'kestrel_mcp_apps_sandbox.py',
+              'kestrel_mcp_recover.py',
               'kestrel_feature_mcp/apps_sandbox/sandbox-entry.js',
               'kestrel_feature_mcp/apps_sandbox/sandbox-service.mjs',
               'kestrel_feature_mcp/apps_sandbox/oauth-panel.js',

@@ -130,24 +130,37 @@ def reconcile(target, request, *, check_only):
 def run(project, profile, *, check_only, presets_agent=None):
     # Use Core's process- AND connected-socket attestation. A PID file, a
     # loopback port or a health response alone cannot identify the recipient.
-    from kestrel_sovereign.cli_stop import _attested_local_process, _local_request, _LocalRequestError
+    from kestrel_sovereign.cli import _operator_api_keys
+    from kestrel_sovereign.cli_stop import _attested_local_process, _local_request, _LocalRequestError, _origin
     from kestrel_sovereign.multi_agent.config import MULTI_AGENT_CONFIG_FILENAME, MultiAgentConfig
-    from kestrel_sovereign.paths import spawned_agent_env
 
     config = MultiAgentConfig.load(project / MULTI_AGENT_CONFIG_FILENAME, auto_discover_fallback=False)
     port = config.host.port
-    host = _attested_local_process(project, pid_file=project / 'logs' / '.host.pid', port=port)
+    if config.host.bind not in {'127.0.0.1', '::1', 'localhost', '0.0.0.0', '::'}:
+        raise RecoveryRefused('loopback_required')
+    host = _attested_local_process(project, pid_file=project / 'logs' / '.host.pid',
+                                   port=port, bind_host=config.host.bind)
     if host is None:
         raise RecoveryRefused('local_host_unavailable')
-    key = spawned_agent_env(project).get('KESTREL_API_KEY')
-    if not key:
+    keys = _operator_api_keys(project)
+    if not keys:
         raise RecoveryRefused('operator_unavailable')
-    headers = {'Host': f'localhost:{port}', 'X-API-Key': key}
+    # Direct and managed launches resolve the project file differently.
+    # Select a credential only on the first read. Never replay a mutation.
+    selected = None
 
     def request(path, body=None, *, method='GET'):
-        response = _local_request(method,
-            f'http://{host.connect_host}:{port}' + path, attestation=host,
-            headers=headers, json=body, timeout=100 if body is not None else 10)
+        nonlocal selected
+        if selected is None and method != 'GET':
+            raise RecoveryRefused('unverified_operator')
+        for key in keys if selected is None else (selected,):
+            response = _local_request(method, _origin(host) + path, attestation=host,
+                headers={'Host': f'localhost:{port}', 'X-API-Key': key}, json=body,
+                timeout=100 if body is not None else 10)
+            if response.status_code not in {401, 403}:
+                break
+        if response.status_code == 200:
+            selected = key
         if response.status_code != 200:
             raise RecoveryRefused(f'http_{response.status_code}')
         value = response.json()

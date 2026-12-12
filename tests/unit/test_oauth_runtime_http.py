@@ -1429,7 +1429,11 @@ async def test_local_operator_recovers_only_selected_mount_on_attested_listener(
                    '--profile', str(path)]
             if check:
                 cmd.append('--check')
-            done = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=30)
+            # An exported operator key wins for a direct host. A managed
+            # launch uses the project file instead. Exercise both from real CLI processes.
+            (tmp_path / '.env').write_text('KESTREL_API_KEY=' + (b.key if check else 'stale-project-key'))
+            env = {**os.environ, 'KESTREL_API_KEY': 'stale-exported-key' if check else b.key}
+            done = await asyncio.to_thread(subprocess.run, cmd, env=env, capture_output=True, text=True, timeout=30)
             assert done.returncode in (0, 1) and done.stdout, done.stderr
             result = json.loads(done.stdout)
             assert (done.returncode == 0) == result['ready']
