@@ -284,6 +284,7 @@ async def test_catalog_quick_setup_is_available_without_starting_consent(oauth_r
     response = await b.client.get('/api/mcp/connectors/catalog')
     assert response.status_code == 200
     assert response.json()['connect_renews_lease'] is True
+    assert response.json()['live_presets'] is True
     assert response.json()['connectors'] == [b.catalog_preset]
     assert response.json()['next_cursor'] is None
     assert (await b.client.get('/api/mcp/connectors/catalog', headers={'X-API-Key': ''})).status_code in {401, 403}
@@ -1339,7 +1340,8 @@ async def test_hot_add_preset_preserves_connected_tools_and_policy(oauth_runtime
     added = dict(b.catalog_preset, name='example.com/second', url='https://second.example.com/mcp')
     cfg = await b.feature.get_config()
     cfg['oauth']['connector_presets'].append(added)
-    await b.feature.set_config(cfg)
+    await b.feature.set_config({'oauth': {'connector_presets': cfg['oauth']['connector_presets']}})
+    assert await b.feature.get_config() == cfg
     assert b.feature._oauth_host is b.host and b.feature._oauth_runtime is b.runtime
     assert b.feature._remote_connections[name] is original
     result = await b.client.get('/api/mcp/connectors/catalog')

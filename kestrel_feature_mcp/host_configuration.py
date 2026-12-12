@@ -152,7 +152,10 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             if not isinstance(config, dict) or set(config) - {'apps', 'oauth', 'inputs', 'tasks'}:
                 raise ValueError('MCP configuration accepts Apps, OAuth, Inputs and Tasks settings')
             apps = AppsSettings.model_validate(deepcopy(config.get('apps', self._apps_settings.model_dump())))
-            oauth = OAuthSettings.model_validate(deepcopy(config.get('oauth', self._oauth_settings.model_dump())))
+            incoming = deepcopy(config.get('oauth', self._oauth_settings.model_dump()))
+            if isinstance(incoming, dict) and set(incoming) == {'connector_presets'}:
+                incoming = self._oauth_settings.model_dump() | incoming
+            oauth = OAuthSettings.model_validate(incoming)
             inputs = InputSettings.model_validate(deepcopy(config.get('inputs', self._input_settings.model_dump())))
             tasks_enabled = config.get('tasks', self._tasks_enabled)
             if not isinstance(tasks_enabled, bool):

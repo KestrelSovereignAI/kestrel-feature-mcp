@@ -210,6 +210,21 @@ defaults only. Removing a preset leaves existing grants alone. Use **Disconnect
 locally** to withdraw access. Changing a registered OAuth client or upgrading
 the Python package still requires a host restart.
 
+For a durable catalog change, edit `features.mcp.config.oauth.connector_presets`
+in the local agent's `kestrel.toml` first. A direct HTTP PATCH by itself affects
+only the running feature. With OAuth enabled, apply the declared list to the
+running agent and verify the result without dropping the current tools.
+
+```sh
+kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --sync-presets Example
+kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --sync-presets Example --check
+```
+
+Use an explicit empty list to remove all presets. Omission is refused to prevent
+an accidental clear. The command verifies the local agent identity and compares
+the live catalog with the file. It leaves all other settings alone. Authorize a
+new connector in the Console once, then add it to the recovery profile if desired.
+
 ### Keep selected connectors available on a local multi-agent host
 
 An idle operator lease lasts 15 minutes by default. Tools are withdrawn before
@@ -497,7 +512,7 @@ Run the same check locally with both wheel paths and a working Docker daemon:
 ```sh
 uv run --locked python tests/browser/run_native.py \
   --core-wheel /path/to/kestrel_sovereign-0.66.21-py3-none-any.whl \
-  --feature-wheel /path/to/kestrel_feature_mcp-0.28.3-py3-none-any.whl \
+  --feature-wheel /path/to/kestrel_feature_mcp-0.29.0-py3-none-any.whl \
   --output /tmp/kestrel-mcp-release-check
 ```
 

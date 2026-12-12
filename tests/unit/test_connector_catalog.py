@@ -147,3 +147,27 @@ def test_connector_search_bounds_the_number_of_endpoints_from_one_server():
                         OfficialRegistryClient()._validate(payload, 'ServerList'))
     choices, truncated = _registry_choices(page, {})
     assert truncated and len(choices) == MAX_ENDPOINT_CHOICES
+
+
+def test_live_preset_sync_requires_explicit_enabled_declaration(tmp_path):
+    from kestrel_mcp_recover import RecoveryRefused, declared_presets
+
+    path = tmp_path / 'kestrel.toml'
+    for settings in ('', '[features.mcp.config.oauth]\nenabled=true',
+                     '[features.mcp.config.oauth]\nenabled=false\nconnector_presets=[]'):
+        path.write_text(settings)
+        with pytest.raises(RecoveryRefused):
+            declared_presets(tmp_path)
+    path.write_text('[features.mcp.config.oauth]\nenabled=true\nconnector_presets=[]')
+    assert declared_presets(tmp_path) == []
+    path.write_text("""
+        [features.mcp.config.oauth]
+        enabled=true
+        [[features.mcp.config.oauth.connector_presets]]
+        name="example.com/notes"
+        title="Notes"
+        url="https://notes.example.com/mcp"
+        scopes=["read"]
+    """)
+    assert declared_presets(tmp_path) == [dict(name='example.com/notes', title='Notes',
+        url='https://notes.example.com/mcp', description='', scopes=['read'])]
