@@ -993,17 +993,25 @@ async def test_resource_rejection_projection_defers_to_durable_state_and_revisio
     assert b.peer.resource.witness == [] and not b.runtime.has_owners
 
 
-@pytest.mark.parametrize('changed', ['revision', 'binding'])
-async def test_status_requires_the_current_original_grant_snapshot(oauth_runtime, changed):
+@pytest.mark.parametrize('changed', ['revision', 'binding', 'generation', 'legacy'])
+async def test_status_tracks_original_authorization_across_token_revisions(oauth_runtime, changed):
     b = oauth_runtime
     name = await authorize(b)
     await connect(b, name)
     credential = b.runtime._credentials[name]
-    # Pure status projection of metadata changed by another durable owner.
-    metadata = replace(credential.snapshot, revision='different-committed-revision') if changed == 'revision' else replace(
-        credential.snapshot, binding=replace(credential.snapshot.binding, scopes=frozenset({'read', 'write'})))
+    snapshot = credential.snapshot
+    # Status is metadata only. A new binding or authorization is a different
+    # owner, even if its revision was identical. Legacy rows have no owner ID.
+    metadata = {
+        'revision': replace(snapshot, revision='different-committed-revision'),
+        'binding': replace(snapshot, binding=replace(snapshot.binding, scopes=frozenset({'read', 'write'}))),
+        'generation': replace(snapshot, generation='a' * 64),
+        'legacy': replace(snapshot, generation=None),
+    }[changed]
     status = b.runtime._status(metadata, credential.budgets)
-    assert status['state'] == 'authorized' and not status['connected']
+    assert status['connected'] is (changed == 'revision')
+    assert status['state'] == ('connected' if changed == 'revision' else 'authorized')
+    assert credential.snapshot is snapshot
     assert b.peer.resource.witness == []
 
 
@@ -1316,6 +1324,24 @@ async def test_authenticated_recovery_renews_original_mount_without_replaying_io
     assert b.peer.resource.witness == ['owned-effect']
 
 
+async def test_fresh_consent_for_the_same_slot_never_renews_the_previous_registration(oauth_runtime):
+    b = oauth_runtime
+    name = await authorize(b)
+    await connect(b, name)
+    original = b.feature._remote_connections[name]
+    previous = original.credential
+    await b.store.revoke_local(previous.snapshot)
+    assert await authorize(b) == name
+    row, = (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+    assert row['state'] == 'authorized' and not row['connected']
+    await connect(b, name)
+    current = b.feature._remote_connections[name]
+    assert current is not original and previous.retired and not original.connection.is_connected
+    assert current.credential.authorization_identity != previous.authorization_identity
+    assert (await b.client.post('/api/owned-credential-call')).status_code == 200
+    assert b.peer.resource.witness == ['owned-effect']
+
+
 async def test_evicted_oauth_tools_are_dormant_until_the_operator_recovers_them(oauth_runtime):
     b = oauth_runtime
     name = await authorize(b)
@@ -1358,7 +1384,7 @@ async def test_hot_add_preset_preserves_connected_tools_and_policy(oauth_runtime
 async def test_recovery_after_lease_retirement_and_real_feature_restart(oauth_runtime):
     b = oauth_runtime
     # A real short lease exercises the same maintenance cutoff as a 15-minute one.
-    b.app.state.mcp_oauth_policy = b.app.state.mcp_oauth_policy.model_copy(update={'lease_seconds': 3.0})
+    b.app.state.mcp_oauth_policy = b.app.state.mcp_oauth_policy.model_copy(update={'lease_seconds': 5.0})
     name = await authorize(b)
     await connect(b, name)
     original = b.feature._remote_connections[name]

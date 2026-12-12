@@ -305,9 +305,12 @@ class OAuthRuntime:
         binding = snapshot.binding
         credential = self._credentials.get(binding.connection_id)
         record = self.feature._remote_connections.get(binding.connection_id)
+        # A Task can rotate tokens independently of the foreground transport.
+        # A registration belongs to the authorization, not a token revision.
+        # Admission and dispatch still authenticate the current stored revision.
         connected = (snapshot.state == 'active' and credential is not None
-            and credential.snapshot.revision == snapshot.revision and credential.snapshot.binding == binding
-            and credential.snapshot.generation == snapshot.generation
+            and snapshot.generation is not None
+            and credential.snapshot.authorization_identity == snapshot.authorization_identity
             and credential.withdrawal_reason is None and record is not None
             and record.credential is credential and record.tools_current and record.connection.is_connected)
         if connected:

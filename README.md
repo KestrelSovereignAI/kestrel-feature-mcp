@@ -274,7 +274,9 @@ kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --profile "$HOME/.kestrel/
 
 Results follow profile order. `recovered` means a dormant connection was
 mounted. `renewed` means the existing registration was current. Healthy
-registrations retain their original bindings on **Renew connection**. Choose
+registrations retain their original bindings on **Renew connection**, including
+after a background Task refresh. A new consent creates a different authorization
+even on the same server. Each dispatch checks the current token revision. Choose
 **Refresh credentials** to exchange the refresh token and reload the catalog. Evicted registrations
 report dormant. Nonzero exit means at least one target needs attention.
 Inspect the connection status before resolving an unknown exchange or refresh.
