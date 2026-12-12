@@ -158,7 +158,8 @@ def connector_catalog_router(registry, configured_presets, current_host_check):
                 if q is None:
                     if cursor is not None:
                         raise HTTPException(status_code=422, detail="Search before requesting another page.")
-                    return {"connectors": [preset.model_dump() for preset in configured_presets()], "next_cursor": None}
+                    return {"connectors": [preset.model_dump() for preset in configured_presets()],
+                            "next_cursor": None, "connect_renews_lease": True, "live_presets": True}
                 if len(q.strip()) < 3:
                     raise HTTPException(status_code=422, detail="Enter at least three characters.")
                 page = await registry().search(q, cursor=cursor)

@@ -36,4 +36,4 @@ if __name__ == '__main__':
     core, = Path('/work/wheels').glob('kestrel_sovereign-*.whl')
     feature, = Path('/work/wheels').glob('kestrel_feature_mcp-*.whl')
     print(json.dumps([verify(core, 'kestrel-sovereign', 'kestrel_sovereign'),
-        verify(feature, 'kestrel-feature-mcp', 'kestrel_feature_mcp', ('kestrel_mcp_apps_sandbox.py',))]))
+        verify(feature, 'kestrel-feature-mcp', 'kestrel_feature_mcp', ('kestrel_mcp_apps_sandbox.py', 'kestrel_mcp_recover.py'))]))

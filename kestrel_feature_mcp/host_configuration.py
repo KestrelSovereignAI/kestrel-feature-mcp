@@ -152,7 +152,10 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             if not isinstance(config, dict) or set(config) - {'apps', 'oauth', 'inputs', 'tasks'}:
                 raise ValueError('MCP configuration accepts Apps, OAuth, Inputs and Tasks settings')
             apps = AppsSettings.model_validate(deepcopy(config.get('apps', self._apps_settings.model_dump())))
-            oauth = OAuthSettings.model_validate(deepcopy(config.get('oauth', self._oauth_settings.model_dump())))
+            incoming = deepcopy(config.get('oauth', self._oauth_settings.model_dump()))
+            if isinstance(incoming, dict) and set(incoming) == {'connector_presets'}:
+                incoming = self._oauth_settings.model_dump() | incoming
+            oauth = OAuthSettings.model_validate(incoming)
             inputs = InputSettings.model_validate(deepcopy(config.get('inputs', self._input_settings.model_dump())))
             tasks_enabled = config.get('tasks', self._tasks_enabled)
             if not isinstance(tasks_enabled, bool):
@@ -175,9 +178,17 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
                 if getattr(self.agent, 'supports_mcp_input_host', None) is not True or not callable(validate):
                     raise TypeError('MCP input requires Core\'s authenticated durable input host')
                 inputs = inputs.model_copy(update={'host': validate(inputs.host)})
-            if (apps == self._apps_settings and oauth == self._oauth_settings
-                    and inputs == self._input_settings and tasks_enabled == self._tasks_enabled):
+            # Presets only prefill consent forms. They do not select grants,
+            # alter tool policy or require retiring live Views, Tasks or leases.
+            if (apps == self._apps_settings and inputs == self._input_settings
+                    and tasks_enabled == self._tasks_enabled
+                    and oauth == self._oauth_settings.model_copy(
+                        update={'connector_presets': oauth.connector_presets})):
                 await self._start_configured_hosts()
+                if self._oauth_settings != oauth:
+                    self._oauth_settings = oauth
+                    if self._oauth_runtime is not None:
+                        self._oauth_runtime.settings = oauth
                 return
             if (self._remote_connections or self.gateway_manager is not None
                     or self.manager is not None and self.manager.owned_containers
@@ -281,12 +292,13 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
     def _connector_catalog_host_check(self, request):
         generation = self._lifecycle_generation
         host = self._oauth_host
+        settings = self._oauth_settings
 
         def check():
             self._require_open(generation)
             self._require_oauth_ready()
-            if self._oauth_host is not host:
-                raise MCPFeatureClosingError('Original MCP OAuth host has been replaced')
+            if self._oauth_host is not host or self._oauth_settings is not settings:
+                raise MCPFeatureClosingError('Original MCP OAuth catalog has been replaced')
             host._require_live(request)
 
         return check

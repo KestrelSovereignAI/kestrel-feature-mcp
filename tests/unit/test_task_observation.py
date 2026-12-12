@@ -58,7 +58,7 @@ async def start_task(b, *, clock=None, schema=None, operation_seconds=None, task
 @pytest.mark.parametrize('state', [
     'original', 'reauthorized', 'refresh-ok', 'refresh-registered', 'refresh-issuer-redirect', 'refresh-invalid-grant',
     'refresh-client-error', 'refresh-unknown', 'contract-drift', 'resource-recovery',
-    'refresh-foreground', 'refresh-budget', 'revoked-in-flight',
+    'refresh-foreground', 'refresh-renewal', 'refresh-budget', 'revoked-in-flight',
 ])
 async def test_restored_task_observation_uses_only_its_encrypted_original_grant(oauth_runtime, state):
     b = oauth_runtime
@@ -74,9 +74,9 @@ async def test_restored_task_observation_uses_only_its_encrypted_original_grant(
     peer = b.peer.resource.settings['extensions'][0]
     assert peer.calls == ['started']
     foreground = b.runtime._credentials[name]
-    if state not in {'refresh-foreground', 'resource-recovery'}:
+    if state not in {'refresh-foreground', 'refresh-renewal', 'resource-recovery'}:
         foreground.lease.revoke()
-    if state != 'refresh-foreground':
+    if state not in {'refresh-foreground', 'refresh-renewal'}:
         await b.feature._close_tasks()
         await b.feature._start_tasks({})
         assert old_host.retired
@@ -199,10 +199,24 @@ async def test_restored_task_observation_uses_only_its_encrypted_original_grant(
         assert b.runtime._credentials[name] is foreground
         assert set(b.feature._remote_connections) == {name}
         assert not runtime.has_observation_owners
-        refreshed = state in {'refresh-ok', 'refresh-foreground', 'refresh-registered', 'refresh-issuer-redirect'}
+        refreshed = state in {'refresh-ok', 'refresh-foreground', 'refresh-renewal', 'refresh-registered', 'refresh-issuer-redirect'}
         assert b.peer.requests.count(('POST', '/token')) == exchanges + refreshed
         assert b.peer.requests.count(('POST', '/register')) == (state in {'refresh-registered', 'refresh-issuer-redirect'})
-        if state == 'refresh-foreground':
+        if state == 'refresh-renewal':
+            # The Task observer rotated the access token in the durable store.
+            # Inventory and renewal must keep the original live registration.
+            current = await b.store.read(foreground.snapshot.binding)
+            assert current.revision != foreground.snapshot.revision
+            mounted = b.feature._remote_connections[name]
+            expiry = foreground.lease.expires_at
+            row, = (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+            assert row['state'] == 'connected' and row['connected']
+            assert foreground.lease.expires_at == expiry
+            await connect(b, name)
+            assert b.feature._remote_connections[name] is mounted
+            assert foreground.lease.expires_at > expiry
+            assert foreground.snapshot.revision == current.revision
+        if state in {'refresh-foreground', 'refresh-renewal'}:
             peer.return_ordinary = True
             response = await b.client.post('/api/owned-credential-call')
             assert response.status_code == 200 and response.json().get('status') == 'ok', response.text

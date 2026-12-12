@@ -36,6 +36,13 @@ class RemoteMCPServer:
     connection: MCPConnection
     tools: list[types.Tool] | None = None
     credential: object | None = None
+    bindings: tuple = ()
+
+    @property
+    def tools_current(self) -> bool:
+        """Core may evict a whole registration while its transport stays open."""
+        return (self.tools is not None and len(self.bindings) == len(self.tools)
+                and all(binding.is_current for binding in self.bindings))
 
     @property
     def owner(self) -> str:

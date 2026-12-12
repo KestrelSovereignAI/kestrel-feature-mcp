@@ -11,6 +11,7 @@ import pytest
 from mcp_types.version import LATEST_HANDSHAKE_VERSION, LATEST_MODERN_VERSION, LATEST_PROTOCOL_VERSION
 from pydantic import ValidationError
 
+from kestrel_sdk.resources import ResourceConflict
 from kestrel_sovereign.endpoints.auth_oauth import _create_jwt
 from kestrel_sovereign.endpoints.mcp_oauth import router as public_oauth_router
 from kestrel_sovereign.features.security.permissions import PermissionLevel
@@ -282,6 +283,8 @@ async def test_catalog_quick_setup_is_available_without_starting_consent(oauth_r
     before = list(b.peer.requests), list(b.peer.resource.requests)
     response = await b.client.get('/api/mcp/connectors/catalog')
     assert response.status_code == 200
+    assert response.json()['connect_renews_lease'] is True
+    assert response.json()['live_presets'] is True
     assert response.json()['connectors'] == [b.catalog_preset]
     assert response.json()['next_cursor'] is None
     assert (await b.client.get('/api/mcp/connectors/catalog', headers={'X-API-Key': ''})).status_code in {401, 403}
@@ -990,17 +993,25 @@ async def test_resource_rejection_projection_defers_to_durable_state_and_revisio
     assert b.peer.resource.witness == [] and not b.runtime.has_owners
 
 
-@pytest.mark.parametrize('changed', ['revision', 'binding'])
-async def test_status_requires_the_current_original_grant_snapshot(oauth_runtime, changed):
+@pytest.mark.parametrize('changed', ['revision', 'binding', 'generation', 'legacy'])
+async def test_status_tracks_original_authorization_across_token_revisions(oauth_runtime, changed):
     b = oauth_runtime
     name = await authorize(b)
     await connect(b, name)
     credential = b.runtime._credentials[name]
-    # Pure status projection of metadata changed by another durable owner.
-    metadata = replace(credential.snapshot, revision='different-committed-revision') if changed == 'revision' else replace(
-        credential.snapshot, binding=replace(credential.snapshot.binding, scopes=frozenset({'read', 'write'})))
+    snapshot = credential.snapshot
+    # Status is metadata only. A new binding or authorization is a different
+    # owner, even if its revision was identical. Legacy rows have no owner ID.
+    metadata = {
+        'revision': replace(snapshot, revision='different-committed-revision'),
+        'binding': replace(snapshot, binding=replace(snapshot.binding, scopes=frozenset({'read', 'write'}))),
+        'generation': replace(snapshot, generation='a' * 64),
+        'legacy': replace(snapshot, generation=None),
+    }[changed]
     status = b.runtime._status(metadata, credential.budgets)
-    assert status['state'] == 'authorized' and not status['connected']
+    assert status['connected'] is (changed == 'revision')
+    assert status['state'] == ('connected' if changed == 'revision' else 'authorized')
+    assert credential.snapshot is snapshot
     assert b.peer.resource.witness == []
 
 
@@ -1286,3 +1297,189 @@ async def test_model_dispatch_keeps_unknown_outcome_after_unexpected_native_cont
     assert len(rows) == 1 and tuple(rows[0]) == ('error', 'ResourceOutcomeUnknown')
     assert await b.agent.tool_effect_store.database.fetchone(
         'SELECT state FROM tool_effect_claims') == ('UNCONFIRMED',)
+
+
+async def test_authenticated_recovery_renews_original_mount_without_replaying_io(oauth_runtime):
+    b = oauth_runtime
+    name = await authorize(b)
+    await connect(b, name)
+    original = b.feature._remote_connections[name]
+    handle = b.agent._direct_tools[b.handle]
+    credential = original.credential
+    expiry = credential.lease.expires_at
+    before = list(b.peer.resource.requests), list(b.peer.requests)
+    # Status reads never extend authority, including reads by the same operator.
+    await b.client.get('/api/mcp/oauth/connections')
+    assert credential.lease.expires_at == expiry
+    foreign = {'X-API-Key': '', 'Authorization': 'Bearer ' + _create_jwt(b.alice)}
+    path = '/api/mcp/oauth/connections/' + name + '/connect'
+    assert (await b.client.post(path, json={}, headers=foreign)).status_code != 200
+    assert credential.lease.expires_at == expiry
+    await connect(b, name)
+    assert b.feature._remote_connections[name] is original
+    assert b.agent._direct_tools[b.handle] is handle
+    assert credential.lease.expires_at > expiry
+    assert (b.peer.resource.requests, b.peer.requests) == before
+    assert (await b.client.post('/api/owned-credential-call')).status_code == 200
+    assert b.peer.resource.witness == ['owned-effect']
+
+
+async def test_fresh_consent_for_the_same_slot_never_renews_the_previous_registration(oauth_runtime):
+    b = oauth_runtime
+    name = await authorize(b)
+    await connect(b, name)
+    original = b.feature._remote_connections[name]
+    previous = original.credential
+    await b.store.revoke_local(previous.snapshot)
+    assert await authorize(b) == name
+    row, = (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+    assert row['state'] == 'authorized' and not row['connected']
+    await connect(b, name)
+    current = b.feature._remote_connections[name]
+    assert current is not original and previous.retired and not original.connection.is_connected
+    assert current.credential.authorization_identity != previous.authorization_identity
+    assert (await b.client.post('/api/owned-credential-call')).status_code == 200
+    assert b.peer.resource.witness == ['owned-effect']
+
+
+async def test_evicted_oauth_tools_are_dormant_until_the_operator_recovers_them(oauth_runtime):
+    b = oauth_runtime
+    name = await authorize(b)
+    await connect(b, name)
+    original = b.feature._remote_connections[name]
+    assert b.agent.unregister_dynamic_tools(remote_owner(name)) > 0
+    assert original.connection.is_connected
+    row, = (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+    assert row['state'] == 'authorized' and not row['connected']
+    await connect(b, name)
+    assert original.credential.retired and not original.connection.is_connected
+    assert (await b.client.post('/api/owned-credential-call')).status_code == 200
+    assert b.peer.resource.witness == ['owned-effect']
+    assert b.peer.requests.count(('POST', '/token')) == 1
+
+
+async def test_hot_add_preset_preserves_connected_tools_and_policy(oauth_runtime):
+    b = oauth_runtime
+    name = await authorize(b)
+    await connect(b, name)
+    original = b.feature._remote_connections[name]
+    added = dict(b.catalog_preset, name='example.com/second', url='https://second.example.com/mcp')
+    cfg = await b.feature.get_config()
+    cfg['oauth']['connector_presets'].append(added)
+    await b.feature.set_config({'oauth': {'connector_presets': cfg['oauth']['connector_presets']}})
+    assert await b.feature.get_config() == cfg
+    assert b.feature._oauth_host is b.host and b.feature._oauth_runtime is b.runtime
+    assert b.feature._remote_connections[name] is original
+    result = await b.client.get('/api/mcp/connectors/catalog')
+    assert result.status_code == 200
+    assert [p['name'] for p in result.json()['connectors']] == [b.catalog_preset['name'], added['name']]
+    assert (await b.client.post('/api/owned-credential-call')).status_code == 200
+    assert b.peer.resource.witness == ['owned-effect']
+    cfg['oauth']['tool_allowlists'] = {added['url']: ['echo']}
+    with pytest.raises(ResourceConflict):
+        await b.feature.set_config(cfg)
+    assert not (await b.feature.get_config())['oauth']['tool_allowlists']
+
+
+async def test_recovery_after_lease_retirement_and_real_feature_restart(oauth_runtime):
+    b = oauth_runtime
+    # A real short lease exercises the same maintenance cutoff as a 15-minute one.
+    b.app.state.mcp_oauth_policy = b.app.state.mcp_oauth_policy.model_copy(update={'lease_seconds': 5.0})
+    name = await authorize(b)
+    await connect(b, name)
+    original = b.feature._remote_connections[name]
+    async with asyncio.timeout(6):
+        while not original.credential.retired:
+            await asyncio.sleep(0.05)
+    assert b.handle not in b.agent._direct_tools
+    await connect(b, name)
+    assert (await b.client.post('/api/owned-credential-call')).status_code == 200
+    await b.agent._unregister_feature_runtime(b.feature, unload=False)
+    await b.agent._activate_feature_runtime(b.feature)
+    b.host, b.runtime = b.feature._oauth_host, b.feature._oauth_runtime
+    assert not b.feature._remote_connections
+    await connect(b, name)
+    assert (await b.client.post('/api/owned-credential-call')).status_code == 200
+    assert b.peer.resource.witness == ['owned-effect', 'owned-effect']
+    assert b.peer.requests.count(('GET', '/authorize')) == b.peer.requests.count(('POST', '/token')) == 1
+    path = '/api/mcp/oauth/connections/' + name
+    assert (await b.client.delete(path)).status_code == 200
+    assert (await b.client.post(path + '/connect', json={})).status_code != 200
+    assert not b.feature._remote_connections and b.handle not in b.agent._direct_tools
+
+
+async def test_local_operator_recovers_only_selected_mount_on_attested_listener(oauth_runtime, tmp_path):
+    import hashlib
+    import os
+    from fastapi import FastAPI
+    from kestrel_sovereign.endpoints.models import get_identity
+    from kestrel_sovereign.multi_agent.process_manager import ProcessManager
+    from kestrel_sovereign.multi_agent.route_name import encode_agent_route_name
+    from kestrel_mcp_recover import Profile, RecoveryRefused, Target, run
+
+    b = oauth_runtime
+    name = await authorize(b)
+    row, = (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
+    target = Target(agent='Example', did_sha256=hashlib.sha256(b.agent.did.encode()).hexdigest(),
+        **{k: row[k] for k in ('server_url', 'issuer', 'resource', 'connection_id', 'scopes')})
+    profile = Profile(targets=[target])
+    with pytest.raises(ValidationError):
+        Profile(targets=[target, target])
+    for key in ('issuer', 'resource', 'server_url', 'scopes'):
+        value = ['write'] if key == 'scopes' else 'https://other.example.com'
+        with pytest.raises(RecoveryRefused, match='grant_mismatch'):
+            target.select([{**row, key: value}])
+    for state in ('revoked', 'authorizing', 'reauthorization_required', 'refresh_unknown',
+                  'outcome_unknown', 'resource_rejected'):
+        with pytest.raises(RecoveryRefused, match=state):
+            target.select([{**row, 'state': state}])
+    with pytest.raises(RecoveryRefused, match='missing_or_ambiguous'):
+        target.select([row, row])
+    b.app.get('/api/identity')(get_identity)
+    app = FastAPI()
+    app.mount('/api/agent-routes/' + encode_agent_route_name(target.agent), b.app)
+    async with serve_http(app, tmp_path / 'operator') as endpoint:
+        port = urlsplit(endpoint.url).port
+        (tmp_path / 'multi_agent.toml').write_text(
+            f'[host]\nport={port}\nbind="127.0.0.1"\n[agents.Example]\n'
+            'data_dir="Example"\nautostart=true\nport=8101\n')
+        import json
+        import subprocess
+        import sys
+
+        async def recover(config=profile, *, check=False):
+            # Use the real operator process, outside the TLS peers' DNS scope.
+            path = tmp_path / 'profile.json'
+            path.write_text(config.model_dump_json())
+            cmd = [sys.executable, '-m', 'kestrel_mcp_recover', '--project', str(tmp_path),
+                   '--profile', str(path)]
+            if check:
+                cmd.append('--check')
+            # An exported operator key wins for a direct host. A managed
+            # launch uses the project file instead. Exercise both from real CLI processes.
+            (tmp_path / '.env').write_text('KESTREL_API_KEY=' + (b.key if check else 'stale-project-key'))
+            env = {**os.environ, 'KESTREL_API_KEY': 'stale-exported-key' if check else b.key}
+            done = await asyncio.to_thread(subprocess.run, cmd, env=env, capture_output=True, text=True, timeout=30)
+            assert done.returncode in (0, 1) and done.stdout, done.stderr
+            result = json.loads(done.stdout)
+            assert (done.returncode == 0) == result['ready']
+            assert result['pid'] == os.getpid()
+            return result['results']
+
+        with pytest.raises(RecoveryRefused, match='local_host_unavailable'):
+            await asyncio.to_thread(run, tmp_path, profile, check_only=False)
+        ProcessManager.write_pid(tmp_path / 'logs/.host.pid', os.getpid(), root=tmp_path, port=port)
+        other = target.model_copy(update={'did_sha256': '0' * 64})
+        assert await recover(Profile(targets=[other])) == ['agent_changed']
+        assert await recover(check=True) == ['dormant']
+        assert not b.feature._remote_connections
+        assert await recover() == ['recovered']
+        record = b.feature._remote_connections[name]
+        assert await recover() == ['renewed']
+        assert b.feature._remote_connections[name] is record and record.tools_current
+        assert await recover(check=True) == ['connected']
+        assert (await b.client.delete('/api/mcp/oauth/connections/' + name)).status_code == 200
+        assert await recover() == ['revoked']
+        assert not b.feature._remote_connections
+        assert b.peer.requests.count(('POST', '/token')) == 1
+        assert not b.peer.resource.witness
