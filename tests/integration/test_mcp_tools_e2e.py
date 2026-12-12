@@ -12,8 +12,9 @@ import os
 import tempfile
 import shutil
 from pathlib import Path
+from threading import Event
 import logging
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 import uuid
 
 from kestrel_feature_mcp.manager import MCPToolManager
@@ -28,38 +29,29 @@ TEST_IMAGE = "kestrel-mcp-test-server"
 @pytest.fixture
 def check_docker():
     """Skip test if Docker is not available."""
+    import docker
+
     try:
-        import docker
-        from docker.credentials.errors import StoreError
-        client = docker.from_env()
-        client.ping()
-    except ImportError as e:
-        pytest.skip(f"Docker SDK not installed: {e}")
-    except docker.credentials.errors.StoreError as e:
-        pytest.skip(f"Docker credential store not available: {e}")
-    except Exception as e:
+        with closing(docker.from_env()) as client:
+            client.ping()
+    except docker.errors.DockerException as e:
+        if os.environ.get("CI") == "true":
+            pytest.fail(f"Docker is required for the selected connector tests: {e}")
         pytest.skip(f"Docker not available: {e}")
 
 @pytest_asyncio.fixture
 async def build_test_image(check_docker):
     """Build the test MCP server image."""
-    try:
-        import docker
-        from docker.credentials.errors import StoreError
-        client = docker.from_env()
-        dockerfile_path = Path(__file__).parent / "mcp_test_server"
+    import docker
 
-        logger.info(f"Building test image {TEST_IMAGE} from {dockerfile_path}...")
-        client.images.build(
-            path=str(dockerfile_path),
-            tag=TEST_IMAGE,
-            rm=True
-        )
-        yield TEST_IMAGE
-        # Optional: cleanup image
-        # client.images.remove(TEST_IMAGE)
-    except docker.credentials.errors.StoreError as e:
-        pytest.skip(f"Docker credential store not available: {e}")
+    tag = f"{TEST_IMAGE}:test-{uuid.uuid4().hex}"
+    context = Path(__file__).parent / "mcp_test_server"
+    with closing(docker.from_env()) as client:
+        await asyncio.to_thread(client.images.build, path=str(context), tag=tag, rm=True)
+        try:
+            yield tag
+        finally:
+            await asyncio.to_thread(client.images.remove, tag)
 
 @pytest_asyncio.fixture
 async def mcp_manager(check_docker):
@@ -135,6 +127,141 @@ async def test_new_manager_restores_its_existing_labeled_container(build_test_im
         assert restored.owned_containers[name]["container"].id == container_id
         await restored.connect_to_tool(name)
         assert (await restored.call_tool(name, "echo", {"text": "restored"})).content[0].text == "Echo: restored"
+
+
+@pytest.mark.asyncio
+@pytest.mark.docker
+@pytest.mark.timeout(60)
+async def test_running_container_rejects_changed_launch_settings(build_test_image, tmp_path):
+    owner = f"did:test:launch-settings-{uuid.uuid4().hex}"
+    environment = {"KESTREL_TEST_VALUE": "launch-one"}
+    volumes = {str(tmp_path): {"bind": "/fixture", "mode": "ro"}}
+    async with _owned_manager(owner) as manager:
+        name = await manager.start_tool_container(build_test_image, environment=environment, volumes=volumes)
+        assert await manager.start_tool_container(
+            build_test_image, command=["python", "server.py"], environment=environment, volumes=volumes,
+        ) == name
+        await manager.connect_to_tool(name)
+        container = manager.owned_containers[name]["container"]
+        started = container.attrs["State"]["StartedAt"]
+        settings = {"environment": environment, "volumes": volumes}
+        for changes in (
+            {"command": ["/kestrel-test-missing-command"]},
+            {"environment": {}},
+            {"environment": {"KESTREL_TEST_VALUE": "launch-two"}},
+            {"volumes": {}},
+            {"volumes": {str(tmp_path): {"bind": "/fixture", "mode": "rw"}}},
+        ):
+            with pytest.raises(RuntimeError, match="different launch settings"):
+                await manager.start_tool_container(build_test_image, **(settings | changes))
+            await asyncio.to_thread(container.reload)
+            assert container.attrs["State"]["StartedAt"] == started
+        assert environment == {"KESTREL_TEST_VALUE": "launch-one"}
+        assert (await manager.call_tool(name, "echo", {"text": "still original"})).content[0].text == "Echo: still original"
+
+
+@pytest.mark.docker
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("store_failure,runtime_failure", [(False, False), (True, False), (False, True), (True, True)])
+async def test_container_unload_reports_store_and_runtime_outcomes(build_test_image, tmp_path, monkeypatch, store_failure, runtime_failure):
+    from docker.errors import NotFound
+    from kestrel_feature_mcp.feature import MCPAgent
+    from kestrel_sdk.tools.result import ToolResultStatus
+    from tests.unit.test_mcp_persistence import core_enablement_agent
+
+    did = f"did:test:unload-{uuid.uuid4().hex}"
+    async with core_enablement_agent(tmp_path, monkeypatch, did) as (agent, backend), _owned_manager(did) as manager:
+        feature = MCPAgent(agent)
+        feature.manager = manager
+        first = await feature.load_tool(build_test_image)
+        assert first.status is ToolResultStatus.OK, first.to_dict()
+        name = first.data["container"]
+        original = manager.owned_containers[name]["container"]
+        changed = await feature.load_tool(build_test_image, args=["/kestrel-test-missing-command"])
+        assert changed.status is ToolResultStatus.ERROR and "different launch settings" in changed.error
+        [saved] = await agent.get_enablement_deltas("mcp_server")
+        assert saved["metadata"]["args"] is None
+        assert manager.owned_containers[name]["connection"].is_connected
+
+        if store_failure:
+            await backend.execute_script('''
+                CREATE TRIGGER refuse_mcp_delete BEFORE DELETE ON feature_enablement
+                BEGIN SELECT RAISE(IGNORE); END;
+            ''')
+
+        async def refuse_remove(container_name, container):
+            assert container_name == name and container.id == original.id
+            raise TimeoutError("test Docker removal deadline")
+
+        with monkeypatch.context() as fault:
+            if runtime_failure:
+                fault.setattr(manager, "_remove_container", refuse_remove)
+            result = await feature.unload_tool(name)
+        expected = ToolResultStatus.ERROR if store_failure or runtime_failure else ToolResultStatus.OK
+        assert result.status is expected, result.to_dict()
+        assert result.data["configuration_removed"] is not store_failure
+        assert result.data["stopped"] is not runtime_failure
+        assert bool(await agent.get_enablement_deltas("mcp_server")) is store_failure
+        assert (name in manager.owned_containers) is runtime_failure
+        assert not manager.get_all_tools()
+        if store_failure:
+            assert "did not remove" in result.error
+            await backend.execute("DROP TRIGGER refuse_mcp_delete")
+        if runtime_failure:
+            assert "test Docker removal deadline" in result.error
+            retry = await feature.unload_tool(name)
+            assert retry.status is ToolResultStatus.OK, retry.to_dict()
+        assert not manager.owned_containers
+        with pytest.raises(NotFound):
+            await asyncio.to_thread(manager.docker_client.containers.get, original.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.docker
+@pytest.mark.timeout(60)
+async def test_cancelled_create_retains_the_original_docker_resource(build_test_image, monkeypatch):
+    from docker.errors import NotFound
+    from kestrel_feature_mcp.manager import container_name_for_image
+
+    owner = f"did:test:cancel-create-{uuid.uuid4().hex}"
+    async with _owned_manager(owner) as manager:
+        client = manager.docker_client
+        name = container_name_for_image(build_test_image, owner)
+        create = client.api.create_container
+        created = Event()
+        acknowledge = Event()
+        original = None
+
+        def delayed_create(*args, **kwargs):
+            nonlocal original
+            receipt = create(*args, **kwargs)
+            original = client.containers.get(receipt["Id"])
+            created.set()
+            assert acknowledge.wait(timeout=10)
+            return receipt
+
+        monkeypatch.setattr(client.api, "create_container", delayed_create)
+        loading = asyncio.create_task(manager.start_tool_container(build_test_image))
+        try:
+            assert await asyncio.to_thread(created.wait, 10)
+            loading.cancel()
+            await asyncio.sleep(0)
+            assert not loading.done(), "caller left before retaining the original Docker resource"
+            acknowledge.set()
+            with pytest.raises(asyncio.CancelledError):
+                await loading
+            assert manager.owned_containers[name]["container"].id == original.id
+            assert await manager.stop_tool(name)
+            with pytest.raises(NotFound):
+                await asyncio.to_thread(client.containers.get, original.id)
+        finally:
+            acknowledge.set()
+            await asyncio.gather(loading, return_exceptions=True)
+            if original is not None and name not in manager.owned_containers:
+                try:
+                    await asyncio.to_thread(original.remove, force=True)
+                except NotFound:
+                    pass
 
 
 @pytest.mark.asyncio
@@ -249,9 +376,9 @@ async def test_mcp_server_lifecycle(mcp_manager, build_test_image):
     container_name = "test-mcp-server"
     
     # 1. Start container
-    logger.info(f"Starting {TEST_IMAGE}...")
+    logger.info(f"Starting {build_test_image}...")
     await mcp_manager.start_tool_container(
-        TEST_IMAGE,
+        build_test_image,
         container_name=container_name,
         environment={"PORT": "8000"}
     )

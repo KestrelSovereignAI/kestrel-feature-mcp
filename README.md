@@ -49,12 +49,21 @@ profile name, for example:
     "scarlet": {
       "command": "/opt/scarlet/scarlet-engine",
       "cwd": "/srv/video-workspace",
-      "args": ["mcp", "--project", "prj_review"],
+      "args": [
+        "mcp", "--server", "http://127.0.0.1:50123",
+        "--token-file", "/srv/video-workspace/editor/access-token",
+        "--project", "prj_review"
+      ],
       "tools": ["project_get", "timeline_get"]
     }
   }
 }
 ```
+
+This read-only example assumes a separate Scarlet engine with a private data
+directory. Substitute its actual loopback port, token file path and project
+ID. Keep the token value out of arguments and chat. Add `timeline_propose`
+to the profile only for an editor allowed to propose changes to this project.
 
 Use `!mcp-load local:scarlet` and `!mcp-unload local:scarlet` to manage the
 session. The agent selects the profile by name. The deployment sets the
@@ -458,8 +467,9 @@ An isolated browser container verifies installed files against both wheels, call
 from an MCP App, retains a Task, restarts the host, refreshes the saved grant,
 and calls the App tool and reads the original Task result. The authorization
 server and MCP server are owned HTTPS test peers. The check installs the
-[Tasks SDK wheels](requirements/mcp-tasks-sdk.txt) and retains the package wheel
-digests and browser result as a workflow artifact.
+[Kestrel MCP SDK wheels](requirements/mcp-tasks-sdk.txt), checks that tool and
+resource retries drop stale request state, and retains the wheel digests and
+browser result as a workflow artifact.
 
 To gate a Core release, check out this repository at a reviewed commit and run
 `.github/actions/release-mcp-check` from that checkout with `candidate: core`.
@@ -469,8 +479,8 @@ Run the same check locally with both wheel paths and a working Docker daemon:
 
 ```sh
 uv run --locked python tests/browser/run_native.py \
-  --core-wheel /path/to/kestrel_sovereign-0.66.20-py3-none-any.whl \
-  --feature-wheel /path/to/kestrel_feature_mcp-0.28.1-py3-none-any.whl \
+  --core-wheel /path/to/kestrel_sovereign-0.66.21-py3-none-any.whl \
+  --feature-wheel /path/to/kestrel_feature_mcp-0.28.3-py3-none-any.whl \
   --output /tmp/kestrel-mcp-release-check
 ```
 
@@ -537,9 +547,10 @@ requests); zero disables them. `KESTREL_MCP_STATE_ONLY_BACKOFF_INITIAL` and
 exponential pacing. Low-level calls without an original host authority check
 do not continue. The SDK's automatic input loop stays disabled. Nonempty input
 requests require the governed input host described below; without it they are
-refused without fulfillment. MCP SDK 2.3 rejects an empty `inputRequests` map
-without `requestState`; that response fails without retry, rather than bypassing
-the native validator. This is a documented SDK limitation, not full conformance.
+refused without fulfillment. The [Kestrel MCP SDK wheels](requirements/mcp-tasks-sdk.txt)
+accept an empty `inputRequests` map without `requestState`. The retry omits
+`requestState`, even when an earlier round supplied it. The stock MCP SDK 2.3.0
+rejects that response at native validation.
 See the [MRTR specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)
 and [public SDK manual loop](https://py.sdk.modelcontextprotocol.io/handlers/multi-round-trip/).
 Managed container and gateway HTTP connections also ignore environment proxies,
@@ -582,7 +593,18 @@ selectors and image references reject surrounding whitespace before routing.
 
 Container creation is recorded before Docker starts the process, so a rejected
 command still leaves an identifiable resource that unload can reclaim. Resource
-configuration transitions are serialized per container; a slow load does not
+reload checks the running container's command, environment, and mounts before
+restarting it. Unload the container before loading different settings. Native
+containers take their environment from the image and explicit launch settings.
+They do not inherit the local Docker client's proxy configuration.
+
+`!mcp-list` includes saved connections whose runtime is unavailable. Use the
+exact listed identifier with `!mcp-unload`, including when a catalog rename or
+change makes an old selector point elsewhere. Unload reports confirmed saved
+configuration removal and runtime retirement separately. A saved OAuth grant
+is managed through the authenticated MCP connection panel.
+
+Resource configuration transitions are serialized per container; a slow load does not
 block another container's unload. Model-facing handles use the image reference,
 while resource ownership keeps the full DID-bound identifier. Ordinary MCP tool calls
 remain concurrent and hold no configuration lock.
@@ -681,17 +703,19 @@ native execution completed but result storage or delivery failed.
 
 Durable MCP Tasks can be enabled for governed OAuth tool calls on the published
 Tasks schema. Install the matched `mcp` and `mcp-types` wheels from the
-[Kestrel MCP SDK release](https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/tag/kestrel-mcp-2.3.1.dev19-ttl1)
+[Kestrel MCP SDK release](https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/tag/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1)
 in the same Python environment as Core and the MCP Feature.
 
 ```sh
-uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-feature-mcp/v0.28.1/requirements/mcp-tasks-sdk.txt
+uv pip install -r https://raw.githubusercontent.com/KestrelSovereignAI/kestrel-feature-mcp/v0.28.3/requirements/mcp-tasks-sdk.txt
 ```
 
-Set `tasks` to `true` in the MCP Feature configuration and enable the Inputs
-and OAuth hosts. Core applies its original tool permission and
-`mcp-tasks` capability policy to each eligible tool call. A managed source
-checkout must resolve the same SDK wheels in its lock before enabling Tasks.
+Enable the Inputs and OAuth hosts and set `tasks` to `true` in the MCP Feature
+configuration. Native Tasks require Core's Task maintenance admission capability.
+See [Runtime requirements](#runtime-requirements). Core applies its original
+tool permission and `mcp-tasks` capability policy to each eligible tool call.
+A managed source checkout must resolve the same SDK wheels in its lock before
+enabling Tasks.
 
 ```json
 {"tasks": true, "inputs": {"enabled": true}, "oauth": {"enabled": true}}
@@ -815,9 +839,9 @@ An unfinished close retains its original owner and is retried before re-enable.
 Version 0.8.0 introduced the native components described below; 0.9.0 added
 completed post-tool policy, 0.10.0 added private initial result associations,
 and 0.10.1 added ownership through physical HTTP delivery.
-Version 0.27 uses Core 0.66.19 or newer and SDK 0.55.0 or newer for native
-Apps, OAuth dynamic registration, Google Workspace and durable tool outcome
-contracts.
+Native Tasks and the test profile require Core 0.66.21 or newer. Apps and OAuth
+use the host capability checks below, with SDK 0.55.0 or newer for native
+Apps, OAuth dynamic registration, Google Workspace and durable tool outcomes.
 Initial publication and result associations are detailed below.
 An unsupported host is refused before connecting or saving enablement.
 The host must declare `supports_durable_tool_effects` as exactly `True`.

@@ -123,14 +123,21 @@ def test_default_container_name_separates_connection_images(images):
 @pytest.mark.asyncio
 async def test_failed_retirement_unpublishes_tools_and_prevents_container_restart():
     manager = MCPToolManager(owner_did="did:test:manager", docker_client=MagicMock())
+    container = MagicMock(status="running", labels={
+        "io.kestrel.mcp.agent-did": manager.owner_did, "io.kestrel.mcp.image": "image:latest",
+    })
+    container.attrs = {"Image": "fixture-id", "Config": {"Env": ["PORT=8000"]}, "HostConfig": {}}
+    manager.docker_client.containers.get.return_value = container
+    manager.docker_client.images.get.return_value.attrs = {"Config": {}}
     connection = AsyncMock()
     connection.close.side_effect = TimeoutError("retirement deadline exceeded")
-    manager.owned_containers["owned"] = {"connection": connection, "tools": [object()]}
+    manager.owned_containers["owned"] = {"container": container, "connection": connection, "tools": [object()]}
     with pytest.raises(TimeoutError, match="retirement deadline"):
         await manager.start_tool_container("image", container_name="owned")
     assert manager.owned_containers["owned"]["connection"] is connection
     assert manager.get_all_tools() == []
-    manager.docker_client.containers.get.assert_not_called()
+    container.restart.assert_not_called()
+    manager.docker_client.containers.create.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -139,6 +146,8 @@ async def test_healthcheck_failure_keeps_the_container_owned_for_unload(initial_
     manager = MCPToolManager(owner_did="did:test:manager", docker_client=MagicMock())
     container = MagicMock(status="running")
     container.labels = {"io.kestrel.mcp.agent-did": "did:test:manager", "io.kestrel.mcp.image": "image:latest"}
+    container.attrs = {"Image": "fixture-id", "Config": {"Env": ["PORT=8000"]}, "HostConfig": {}}
+    manager.docker_client.images.get.return_value.attrs = {"Config": {}}
     manager.docker_client.containers.get.return_value = container
     if initial_state == "new":
         # The second inspection retrieves logs after the failed healthcheck.

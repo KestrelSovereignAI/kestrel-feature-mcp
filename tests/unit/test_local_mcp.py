@@ -157,8 +157,14 @@ async def test_local_process_exit_leaves_tool_outcome_unknown(local_profile):
         assert not tool.bound_caller.is_current
         with pytest.raises(ValueError, match="changed"):
             await tool.bound_caller("exit_while_recording", {"value": "unsafe replay"})
+        await host.persist_feature_enablement(
+            "mcp_server", "old", "disabled", actor="operator", metadata={"mode": "gateway"}
+        )
         listed = await feature.list_tools()
         assert listed.status is ToolResultStatus.PARTIAL
+        assert listed.data["saved"] == [
+            {"connection": "old", "mode": "gateway", "status": "disabled"}
+        ]
         assert listed.data["local"][0]["connected"] is False
         assert (directory / "witness").read_text() == "one attempt"
     finally:

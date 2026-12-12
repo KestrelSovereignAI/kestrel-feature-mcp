@@ -543,13 +543,31 @@ async def test_generic_mcp_unload_cannot_bypass_original_oauth_owner(oauth_runti
     b = oauth_runtime
     name = await authorize(b)
     await connect(b, name)
-    result = await b.feature._unload_remote(name)
+    result = await b.feature.unload_tool(name)
     assert result.status.value == 'error'
+    assert 'authenticated MCP connection panel' in result.error
     assert name in b.feature._remote_connections
     assert await b.feature._read_server_delta(name) is not None
     assert (await b.client.post('/api/owned-credential-call')).status_code == 200
     assert b.peer.resource.witness == ['owned-effect']
 
+
+async def test_disconnect_reports_unacknowledged_saved_enablement(oauth_runtime):
+    b = oauth_runtime
+    name = await authorize(b)
+    await connect(b, name)
+    await b.host.database.execute_script('''
+        CREATE TRIGGER refuse_mcp_oauth_delete BEFORE DELETE ON feature_enablement
+        BEGIN SELECT RAISE(IGNORE); END;
+    ''')
+    result = await b.client.delete('/api/mcp/oauth/connections/' + name)
+    assert result.status_code == 503, result.text
+    assert result.json()['error']['code'] == 'mcp_oauth_outcome_unknown_do_not_replay'
+    assert await b.feature._read_server_delta(name) is not None
+    assert name not in b.feature._remote_connections
+    assert b.handle not in b.agent._direct_tools
+    row = await b.host.database.fetch_one('SELECT ciphertext FROM mcp_oauth_credential_slots')
+    assert row[0] is None
 
 
 

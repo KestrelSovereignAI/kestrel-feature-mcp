@@ -66,6 +66,8 @@ async def test_connect_cannot_acquire_another_agents_container(labels, monkeypat
 async def test_same_agent_new_manager_adopts_its_labeled_connection():
     client = MagicMock()
     container = MagicMock(status="running", labels={MCP_OWNER_LABEL: "did:test:owner", MCP_IMAGE_LABEL: "image:latest"})
+    container.attrs = {"Image": "fixture-id", "Config": {"Env": ["PORT=8000"]}, "HostConfig": {}}
+    client.images.get.return_value.attrs = {"Config": {}}
     client.containers.get.return_value = container
     manager = MCPToolManager(owner_did="did:test:owner", docker_client=client)
     manager._wait_for_container_ready = AsyncMock()

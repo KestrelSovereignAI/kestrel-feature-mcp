@@ -12,7 +12,8 @@ RUN if [ "$RELEASE_WHEELS" = 1 ]; then \
     uv sync --locked --extra test --no-install-project --no-install-package kestrel-sovereign --python 3.14 \
     && uv pip install --python /work/.venv/bin/python /work/wheels/*.whl -r requirements/mcp-tasks-sdk.txt \
     && uv pip check --python /work/.venv/bin/python \
-    && .venv/bin/python -I tests/release/verify_wheels.py; \
+    && .venv/bin/python -I tests/release/verify_wheels.py \
+    && .venv/bin/python -m pytest -q --runxfail tests/unit/test_mrtr_native.py::test_empty_input_map_retry_drops_the_previous_request_state; \
   else \
     uv sync --locked --extra test --python 3.14; \
   fi

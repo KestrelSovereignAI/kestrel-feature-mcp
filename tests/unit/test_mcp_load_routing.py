@@ -15,6 +15,7 @@ import pytest
 
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_feature_mcp.feature import MCPAgent, _GATEWAY_OWNER
+from tests.unit.test_remote_mcp import RegistryHost
 
 
 class _FakeHost:
@@ -32,11 +33,29 @@ class _FakeHost:
         return len(self.registered.pop(owner, []))
 
 
-def _feature(*, manager=None, gateway=None) -> MCPAgent:
-    feat = MCPAgent(_FakeHost())
+def _feature(*, manager=None, gateway=None, host=None) -> MCPAgent:
+    feat = MCPAgent(host if host is not None else _FakeHost())
     feat.manager = manager
     feat.gateway_manager = gateway
     return feat
+
+
+@pytest.mark.parametrize("producer", ["load_tool", "_load_via_container", "_load_via_gateway", "gateway_enable", "gateway_start"])
+async def test_unsupported_execution_host_is_rejected_before_catalog_or_docker(producer, monkeypatch):
+    host = _FakeHost()
+    host.unregister_dynamic_tools = None
+    feature = _feature(host=host, gateway=SimpleNamespace(is_connected=True))
+
+    def reject_io(*args, **kwargs):
+        pytest.fail("Unsupported host reached connector acquisition")
+
+    monkeypatch.setattr(feature, "_resolve_load_route", reject_io)
+    monkeypatch.setattr(feature, "_ensure_container_manager", reject_io)
+    monkeypatch.setattr(feature, "_reject_unknown_servers", reject_io)
+    monkeypatch.setattr("kestrel_feature_mcp.feature.check_docker_mcp_available", reject_io)
+    result = await getattr(feature, producer)("time")
+    assert result.status is ToolResultStatus.ERROR
+    assert "governed dynamic tool registry" in result.error
 
 
 # --- pure routing -----------------------------------------------------------
@@ -163,16 +182,18 @@ async def test_unload_routes_gateway_server_to_gateway_disable():
     gw.is_connected = True
     gw.gateway = SimpleNamespace(requested_servers={"time", "fetch"})
     gw.disable_server = AsyncMock()
-    feat = _feature(manager=MagicMock(), gateway=gw)
+    host = RegistryHost()
+    await host.persist_feature_enablement("mcp_server", "time", "enabled", actor="test", metadata={"mode": "gateway"})
+    feat = _feature(manager=MagicMock(), gateway=gw, host=host)
     feat._mount_gateway_tools = MagicMock(return_value=3)
-    feat._forget_server = AsyncMock()
     feat._reject_unknown_servers = AsyncMock(return_value=None)
 
     res = await feat.unload_tool("time")
     assert res.status is ToolResultStatus.OK
     feat._reject_unknown_servers.assert_awaited_once_with(["fetch"])
     gw.disable_server.assert_awaited_once_with("time")
-    feat._forget_server.assert_awaited_once_with("time")
+    assert res.data["configuration_removed"]
+    assert not host.saved
 
 
 @pytest.mark.asyncio
@@ -183,16 +204,18 @@ async def test_unload_accepts_image_alias_for_gateway_server():
     gw.is_connected = True
     gw.gateway = SimpleNamespace(requested_servers={"time", "fetch"})
     gw.disable_server = AsyncMock()
-    feat = _feature(manager=MagicMock(), gateway=gw)
+    host = RegistryHost()
+    await host.persist_feature_enablement("mcp_server", "time", "enabled", actor="test", metadata={"mode": "gateway"})
+    feat = _feature(manager=MagicMock(), gateway=gw, host=host)
     feat._mount_gateway_tools = MagicMock(return_value=2)
-    feat._forget_server = AsyncMock()
     feat._reject_unknown_servers = AsyncMock(return_value=None)
 
     res = await feat.unload_tool("mcp/time")
     assert res.status is ToolResultStatus.OK
     feat._reject_unknown_servers.assert_awaited_once_with(["fetch"])
     gw.disable_server.assert_awaited_once_with("time")
-    feat._forget_server.assert_awaited_once_with("time")
+    assert res.data["configuration_removed"]
+    assert not host.saved
 
 
 @pytest.mark.asyncio

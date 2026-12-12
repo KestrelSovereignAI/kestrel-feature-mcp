@@ -6,11 +6,12 @@ runtime for OAuth connections that negotiate Tasks.
 
 import asyncio
 import logging
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from functools import partial
 
 from mcp import types
 from mcp.shared.exceptions import MCPError
+from kestrel_sdk.operator import OperatorAuthorizationError
 from kestrel_sdk.resources import ResourceConflict, ResourceError, ResourceOutcomeUnknown, ResourceUnsupported, observed_outcome_unknown
 from kestrel_sdk.security.exceptions import SSRFError
 from kestrel_sdk.tools import DeferredToolResult, NativeAction, ToolResult
@@ -49,6 +50,7 @@ class MCPTaskRuntime:
         self._observations = {}
         self._observation_lifecycle = {}
         self._task_operations = {}
+        self._maintenance_stop = asyncio.Event()
 
     def register(self, owner, registered):
         self._registrations[owner] = tuple(registered)
@@ -85,8 +87,27 @@ class MCPTaskRuntime:
         return await self.host.admit(registered.binding, authorization_lease=lease,
             authorization_id=identity, contract=contract.canonical_json)
 
+    def stop_maintenance(self):
+        self._maintenance_stop.set()
+
+    async def run_maintenance(self, settings):
+        while not self._maintenance_stop.is_set():
+            try:
+                async with asyncio.timeout(settings.maintenance_seconds):
+                    await self._maintenance_stop.wait()
+            except TimeoutError:
+                try:
+                    await self.maintain(observe=settings.observe)
+                except OperatorAuthorizationError:
+                    if not self._maintenance_stop.is_set():
+                        raise
+
     async def maintain(self, *, observe):
+        if self._maintenance_stop.is_set():
+            return
         for handle in await self.host.maintain(observe=observe):
+            if self._maintenance_stop.is_set():
+                return
             if handle in self._task_operations:
                 continue
             try:
@@ -225,6 +246,7 @@ class MCPTaskRuntime:
         """Read and retain one native Task result on a dedicated connection."""
         self.feature._require_oauth_ready()
         oauth = self.feature._oauth_runtime
+        admission = self.host.maintenance_admission if scheduled else nullcontext
         async with oauth.host.borrow_task_observation(self.host, handle, scheduled=scheduled) as lease:
             async with lease.operation() as check:
                 if scheduled and lease.scheduled_observation_expired():
@@ -238,11 +260,13 @@ class MCPTaskRuntime:
                     raise
                 close = partial(self._retire_observation, handle, connection)
                 try:
-                    await self._connect_task(connection, contract, check)
-                    auth.arm()
+                    async with admission():
+                        await self._connect_task(connection, contract, check)
+                        auth.arm()
                     try:
-                        result = await connection.request_task(auth.request,
-                            incarnation=connection.incarnation, round_check=check)
+                        async with admission():
+                            result = await connection.request_task(auth.request,
+                                incarnation=connection.incarnation, round_check=check)
                     except MCPError as error:
                         if error.code == types.INVALID_PARAMS:
                             await lease.block('remote_unavailable')
