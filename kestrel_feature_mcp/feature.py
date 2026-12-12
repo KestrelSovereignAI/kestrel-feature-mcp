@@ -257,7 +257,8 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 "MCP execution requires the host's durable tool-effect journal and explicit intent binding (Core 0.64.0 or newer)",
             )
 
-    def _mount_tools(self, owner: str, handle_prefix: str, tool_dicts, caller) -> int:
+    def _mount_tools(self, owner: str, handle_prefix: str, tool_dicts, caller, *,
+                     oauth_record: RemoteMCPServer | None = None) -> int:
         """Mount a set of MCP tools into the host registry under ``owner``.
 
         Idempotent refresh: any previously-mounted tools for ``owner`` are
@@ -284,11 +285,14 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
             app_executor=publications.executor if publications is not None else None,
             input_runtime=self._input_runtime, task_runtime=self._task_runtime)
         self._unmount_tools(owner)
-        if publications is None and self._input_runtime is None and self._task_runtime is None:
+        if (oauth_record is None and publications is None
+                and self._input_runtime is None and self._task_runtime is None):
             return self.agent.register_dynamic_tools(owner, wrappers)
         registered = []
         count = self.agent.register_dynamic_tools(owner, wrappers,
             on_registered=lambda tool, binding: registered.append(RegisteredAppTool(tool, binding)))
+        if oauth_record is not None:
+            oauth_record.bindings = tuple(item.binding for item in registered)
         if publications is not None:
             publications.register(owner, registered, is_current=app_registration_current)
         if self._input_runtime is not None:
@@ -662,8 +666,9 @@ class MCPAgent(MCPHostFeatureMixin, Feature):
                 )
                 mounted = self._mount_tools(
                     owner, f"remote_{name[-12:]}", record.tool_descriptions(), caller,
+                    oauth_record=record if credential is not None else None,
                 )
-                if credential is not None and discovered and mounted == 0:
+                if credential is not None and not record.tools_current:
                     raise RemoteMCPError("MCP tools exceed the host registry capacity; configure a tool allowlist")
                 tools = [tool.name for tool in record.tools]
                 data = {"connection": name, "url": endpoint.url, "via": "remote", "auth": authentication,

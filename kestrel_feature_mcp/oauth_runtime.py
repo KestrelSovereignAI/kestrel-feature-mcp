@@ -307,8 +307,14 @@ class OAuthRuntime:
         record = self.feature._remote_connections.get(binding.connection_id)
         connected = (snapshot.state == 'active' and credential is not None
             and credential.snapshot.revision == snapshot.revision and credential.snapshot.binding == binding
+            and credential.snapshot.generation == snapshot.generation
             and credential.withdrawal_reason is None and record is not None
-            and record.credential is credential and record.tools is not None and record.connection.is_connected)
+            and record.credential is credential and record.tools_current and record.connection.is_connected)
+        if connected:
+            try:
+                credential.lease.require_background()
+            except OperatorAuthorizationError:
+                connected = False
         state = {'active': 'authorized', 'exchanging': 'outcome_unknown', 'refreshing': 'refresh_unknown',
             'revoked': 'revoked', 'authorizing': 'reauthorization_required'}[snapshot.state]
         if snapshot.state == 'authorizing' and any(
@@ -368,18 +374,25 @@ class OAuthRuntime:
     async def connect(self, context, check, name, *, refresh=False):
         self._require_open()
         identity, store = self._identity_store(context)
-        # Resolve this principal's slot before touching any process-local owner.
-        snapshot = await self._snapshot(store, context, name, check)
-        if snapshot.state != 'active':
-            raise GrantRejected('This OAuth grant requires new authorization or explicit local disconnect')
-        issuer_redirect_uri = self._issuer_redirect(identity)
-        if not self._identity_matches(snapshot.binding, identity, issuer_redirect_uri):
-            raise GrantRejected('The OAuth client identity changed; new authorization is required')
-        google = self._google_client(snapshot.binding.server_url, identity)
-        if self.settings.close_seconds >= identity['lease_seconds']:
-            raise GrantRejected('OAuth close budget must be shorter than its host lease')
         async with connection_lifecycle(self._connections, name):
-            check()
+            # Re-read under the owner lock. A refresh or local disconnect
+            # ahead of us may have replaced the previous revision.
+            snapshot = await self._snapshot(store, context, name, check)
+            if snapshot.state != 'active':
+                raise GrantRejected('This OAuth grant requires new authorization or explicit local disconnect')
+            issuer_redirect_uri = self._issuer_redirect(identity)
+            if not self._identity_matches(snapshot.binding, identity, issuer_redirect_uri):
+                raise GrantRejected('The OAuth client identity changed; new authorization is required')
+            google = self._google_client(snapshot.binding.server_url, identity)
+            if self.settings.close_seconds >= identity['lease_seconds']:
+                raise GrantRejected('OAuth close budget must be shorter than its host lease')
+            if not refresh and self._status(snapshot, identity)['connected']:
+                # Only this authenticated CONNECT may renew the live lease.
+                # Preserve the exact registration and in-flight tool calls.
+                credential = self._credentials[name]
+                await credential.admit()
+                check()
+                return self._status(credential.snapshot, identity)
             previous = self._credentials.get(name)
             if previous is not None:
                 await self._retire_connection(name, previous)

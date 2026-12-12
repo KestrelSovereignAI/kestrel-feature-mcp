@@ -203,7 +203,67 @@ pass through Core's permission, approval, policy and audit boundary.
 
 Apps, OAuth and operator input share one feature configuration generation. Omitted settings are
 preserved, all enabled domains are validated before replacement, and existing
-connections or pending authorizations must be retired before changing settings.
+connections or pending authorizations must be retired before changing host policy.
+You can add, edit or remove `oauth.connector_presets` through the running
+feature configuration without unloading connectors. The catalog supplies form
+defaults only. Removing a preset leaves existing grants alone. Use **Disconnect
+locally** to withdraw access. Changing a registered OAuth client or upgrading
+the Python package still requires a host restart.
+
+### Keep selected connectors available on a local multi-agent host
+
+An idle operator lease lasts 15 minutes by default. Tools are withdrawn before
+expiry so the original owner can close. The provider grant may still be valid.
+Core also starts with a fresh registry after a restart. Once you have authorized
+a connector, the optional `kestrel-mcp-recover` command can restore it using
+the same operator account. It never signs in, prompts for consent or calls a tool.
+
+Install the feature in the same environment as Core 0.66.21 or later. This
+command requires a local multi-agent project with a live Core PID record,
+a loopback listener and the original `KESTREL_API_KEY`. The command uses
+Core's process and socket ownership checks before sending that key. Keep the
+project and recovery profile under the operator's control.
+
+1. Connect the agent in the Console. Use the same local operator for recovery.
+2. For each agent, read the authenticated agent route's `/api/identity` and
+   `/api/mcp/oauth/connections`. Hash the UTF-8 DID with SHA-256. Copy the
+   connection ID, exact server URL, issuer, resource and approved scopes from
+   the selected connection. Save a private JSON profile in this format,
+   replacing both example identifiers.
+
+```json
+{"targets":[{
+  "agent":"Example",
+  "did_sha256":"<64 lowercase hex digits>",
+  "connection_id":"mcp-remote-<64 lowercase hex digits>",
+  "server_url":"https://drivemcp.googleapis.com/mcp/v1",
+  "issuer":"https://accounts.google.com",
+  "resource":"https://drivemcp.googleapis.com/mcp/v1",
+  "scopes":["https://www.googleapis.com/auth/drive.readonly"]
+}]}
+```
+
+3. Run once with `--check` for read-only status, then without it for recovery.
+
+```sh
+kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --profile "$HOME/.kestrel/mcp/recovery.json" --check
+kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --profile "$HOME/.kestrel/mcp/recovery.json"
+```
+
+4. Schedule the second command as the operator at login and periodically
+   using a non-overlapping service manager. One minute is suitable for the
+   default lease. Allow enough time for the slowest target before the next
+   lease expires. After restart the next successful run restores selected
+   grants. Edit the profile to change the selected set without restarting.
+   Stop the job to let leases expire. Tool permissions still apply on every call.
+
+Results follow profile order. `recovered` means a dormant connection was
+mounted. `renewed` means the existing registration was current. Healthy
+registrations retain their original bindings on a normal Connect. Refresh
+credentials explicitly when a new connection is needed. Evicted registrations
+report dormant. Nonzero exit means at least one target needs attention.
+Inspect the connection status before resolving an unknown exchange or refresh.
+A revoked grant needs new consent. The command never starts that flow.
 
 ### Google Workspace connectors
 

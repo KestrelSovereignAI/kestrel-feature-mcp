@@ -1,6 +1,6 @@
 [project]
 name = "kestrel-feature-mcp"
-version = "0.28.3"
+version = "0.29.0"
 description = "Model Context Protocol (MCP) server management for Kestrel Sovereign agents"
 readme = "README.md"
 license = "Apache-2.0"
@@ -35,6 +35,7 @@ test = [
 MCPAgent = "kestrel_feature_mcp.feature:MCPAgent"
 
 [project.scripts]
+kestrel-mcp-recover = "kestrel_mcp_recover:main"
 kestrel-mcp-apps-sandbox = "kestrel_mcp_apps_sandbox:main"
 
 [build-system]
@@ -48,6 +49,7 @@ allow-direct-references = true
 packages = ["kestrel_feature_mcp"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"kestrel_mcp_recover.py" = "kestrel_mcp_recover.py"
 "kestrel_mcp_apps_sandbox.py" = "kestrel_mcp_apps_sandbox.py"
 
 [tool.pytest.ini_options]
