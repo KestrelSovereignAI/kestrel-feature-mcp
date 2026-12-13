@@ -171,3 +171,11 @@ def test_live_preset_sync_requires_explicit_enabled_declaration(tmp_path):
     """)
     assert declared_presets(tmp_path) == [dict(name='example.com/notes', title='Notes',
         url='https://notes.example.com/mcp', description='', scopes=['read'])]
+
+
+@pytest.mark.parametrize('value', ['A' * 64, 'a' * 64 + '  -', 'g' * 64, '0' * 63, ''])
+def test_preset_pin_is_validated_before_opening_project_or_contacting_host(tmp_path, value):
+    from kestrel_mcp_recover import RecoveryRefused, run
+
+    with pytest.raises(RecoveryRefused, match='invalid_agent_digest'):
+        run(tmp_path / 'no-project', None, check_only=True, presets_agent='Example', expected_did_hash=value)

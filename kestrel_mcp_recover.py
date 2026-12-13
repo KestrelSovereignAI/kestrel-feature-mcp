@@ -10,7 +10,11 @@ import sys
 import tomllib
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, model_validator,
+)
+
+DIDHash = Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{64}$', strict=True)]
 
 
 class RecoveryRefused(RuntimeError):
@@ -22,7 +26,7 @@ class Target(BaseModel):
 
     model_config = ConfigDict(extra='forbid', strict=True, frozen=True, hide_input_in_errors=True)
     agent: str = Field(min_length=1, max_length=256)
-    did_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    did_sha256: DIDHash
     connection_id: str = Field(pattern=r'^mcp-remote-[0-9a-f]{64}$')
     server_url: str = Field(pattern=r'^https://', max_length=4096)
     resource: str = Field(pattern=r'^https://', max_length=4096)
@@ -86,8 +90,6 @@ def declared_presets(data_dir):
 
 def sync_presets(agent, expected_did_hash, data_dir, request, *, check_only):
     """Apply the operator declaration to the independently pinned live identity."""
-    if not expected_did_hash:
-        raise RecoveryRefused('expected_agent_required')
     # Only the serving process owns the live database. Even a read-only
     # SQLite connection can participate in the shared WAL index.
     base = agent_route(agent, expected_did_hash, request)
@@ -126,6 +128,14 @@ def reconcile(target, request, *, check_only):
 
 
 def run(project, profile, *, check_only, presets_agent=None, expected_did_hash=None):
+    if presets_agent is not None:
+        if expected_did_hash is None:
+            raise RecoveryRefused('expected_agent_required')
+        try:
+            expected_did_hash = TypeAdapter(DIDHash).validate_python(expected_did_hash)
+        except ValidationError:
+            raise RecoveryRefused('invalid_agent_digest') from None
+    project = project.resolve(strict=True)
     # Use Core's process- AND connected-socket attestation. A PID file, a
     # loopback port or a health response alone cannot identify the recipient.
     from kestrel_sovereign.cli import _operator_api_keys
@@ -205,7 +215,7 @@ def main():
         parser.error('--did-sha256 is only valid with --sync-presets')
     try:
         profile = Profile.model_validate_json(args.profile.read_bytes()) if args.profile else None
-        report = run(args.project.resolve(strict=True), profile, check_only=args.check,
+        report = run(args.project, profile, check_only=args.check,
                      presets_agent=args.sync_presets, expected_did_hash=args.did_sha256)
     except RecoveryRefused as error:
         report = {'ready': False, 'error': str(error)}

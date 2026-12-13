@@ -1504,6 +1504,7 @@ runpy.run_module('kestrel_mcp_recover', run_name='__main__', alter_sys=True)
             + ''.join(f'{key}={json.dumps(value)}\n' for key, value in preset.items()))
         args = ('--sync-presets', target.agent)
         assert (await operator(*args))['error'] == 'expected_agent_required'
+        assert (await operator(*args, '--did-sha256', 'A' * 64))['error'] == 'invalid_agent_digest'
         assert (await operator(*args, '--did-sha256', other.did_sha256))['error'] == 'agent_changed'
         current = await operator(*args, '--did-sha256', target.did_sha256, check=True)
         assert current['ready'] and current['presets'] == 'current'

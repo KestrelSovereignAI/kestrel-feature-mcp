@@ -211,7 +211,9 @@ locally** to withdraw access. Changing a registered OAuth client or upgrading
 the Python package still requires a host restart.
 
 For a durable catalog change, edit `features.mcp.config.oauth.connector_presets`
-in the local agent's `kestrel.toml` first. A direct HTTP PATCH by itself affects
+in the local agent's `kestrel.toml` first. Confirm that `multi_agent.toml` still
+points to the directory the running agent started with. That directory supplies
+the preset list. A direct HTTP PATCH by itself affects
 only the running feature. With OAuth enabled, apply the declared list to the
 running agent and verify the result without dropping the current tools.
 Set `EXPECTED_DID_SHA256` to the trusted agent's `did_sha256` from your
