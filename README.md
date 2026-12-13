@@ -211,13 +211,20 @@ locally** to withdraw access. Changing a registered OAuth client or upgrading
 the Python package still requires a host restart.
 
 For a durable catalog change, edit `features.mcp.config.oauth.connector_presets`
-in the local agent's `kestrel.toml` first. A direct HTTP PATCH by itself affects
+in the local agent's `kestrel.toml` first. Confirm that `multi_agent.toml` still
+points to the directory the running agent started with. That directory supplies
+the preset list. A direct HTTP PATCH by itself affects
 only the running feature. With OAuth enabled, apply the declared list to the
 running agent and verify the result without dropping the current tools.
+Set `EXPECTED_DID_SHA256` to the trusted agent's `did_sha256` from your
+operator profile or deployment record. Use the lowercase SHA-256 hex digest
+of its UTF-8 canonical DID. The command compares that pin with the authenticated
+identity route. It reads only the configuration files and leaves the agent's
+live database to its host.
 
 ```sh
-kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --sync-presets Example
-kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --sync-presets Example --check
+kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --sync-presets Example --did-sha256 "$EXPECTED_DID_SHA256"
+kestrel-mcp-recover --project "$KESTREL_PROJECT_ROOT" --sync-presets Example --did-sha256 "$EXPECTED_DID_SHA256" --check
 ```
 
 Use an explicit empty list to remove all presets. Omission is refused to prevent
@@ -514,7 +521,7 @@ Run the same check locally with both wheel paths and a working Docker daemon:
 ```sh
 uv run --locked python tests/browser/run_native.py \
   --core-wheel /path/to/kestrel_sovereign-0.66.21-py3-none-any.whl \
-  --feature-wheel /path/to/kestrel_feature_mcp-0.29.0-py3-none-any.whl \
+  --feature-wheel /path/to/kestrel_feature_mcp-0.29.1-py3-none-any.whl \
   --output /tmp/kestrel-mcp-release-check
 ```
 

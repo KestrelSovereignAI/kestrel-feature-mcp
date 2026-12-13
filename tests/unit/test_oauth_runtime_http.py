@@ -1412,6 +1412,7 @@ async def test_local_operator_recovers_only_selected_mount_on_attested_listener(
     import hashlib
     import os
     from fastapi import FastAPI
+    from kestrel_sovereign.endpoints.features import router as features_router
     from kestrel_sovereign.endpoints.models import get_identity
     from kestrel_sovereign.multi_agent.process_manager import ProcessManager
     from kestrel_sovereign.multi_agent.route_name import encode_agent_route_name
@@ -1436,6 +1437,7 @@ async def test_local_operator_recovers_only_selected_mount_on_attested_listener(
     with pytest.raises(RecoveryRefused, match='missing_or_ambiguous'):
         target.select([row, row])
     b.app.get('/api/identity')(get_identity)
+    b.app.include_router(features_router)
     app = FastAPI()
     app.mount('/api/agent-routes/' + encode_agent_route_name(target.agent), b.app)
     async with serve_http(app, tmp_path / 'operator') as endpoint:
@@ -1447,12 +1449,18 @@ async def test_local_operator_recovers_only_selected_mount_on_attested_listener(
         import subprocess
         import sys
 
-        async def recover(config=profile, *, check=False):
-            # Use the real operator process, outside the TLS peers' DNS scope.
-            path = tmp_path / 'profile.json'
-            path.write_text(config.model_dump_json())
-            cmd = [sys.executable, '-m', 'kestrel_mcp_recover', '--project', str(tmp_path),
-                   '--profile', str(path)]
+        async def operator(*args, check=False):
+            # The separate operator must never attach to a live SQLite database,
+            # even read-only. Exercise the real entry point and real HTTP socket.
+            guard = """
+import runpy, sys
+def refuse_database(event, args):
+    if event == 'sqlite3.connect':
+        raise AssertionError('Operator attempted to open SQLite')
+sys.addaudithook(refuse_database)
+runpy.run_module('kestrel_mcp_recover', run_name='__main__', alter_sys=True)
+"""
+            cmd = [sys.executable, '-c', guard, '--project', str(tmp_path), *args]
             if check:
                 cmd.append('--check')
             # An exported operator key wins for a direct host. A managed
@@ -1463,6 +1471,14 @@ async def test_local_operator_recovers_only_selected_mount_on_attested_listener(
             assert done.returncode in (0, 1) and done.stdout, done.stderr
             result = json.loads(done.stdout)
             assert (done.returncode == 0) == result['ready']
+            if result['ready']:
+                assert result['pid'] == os.getpid()
+            return result
+
+        async def recover(config=profile, *, check=False):
+            path = tmp_path / 'profile.json'
+            path.write_text(config.model_dump_json())
+            result = await operator('--profile', str(path), check=check)
             assert result['pid'] == os.getpid()
             return result['results']
 
@@ -1476,6 +1492,26 @@ async def test_local_operator_recovers_only_selected_mount_on_attested_listener(
         assert await recover() == ['recovered']
         record = b.feature._remote_connections[name]
         assert await recover() == ['renewed']
+        assert b.feature._remote_connections[name] is record and record.tools_current
+        # Only operator declarations live here. The agent database belongs
+        # to the host and is neither present nor needed by the client.
+        directory = tmp_path / target.agent
+        directory.mkdir()
+        preset = b.catalog_preset
+        (directory / 'kestrel.toml').write_text(
+            '[features.mcp.config.oauth]\nenabled=true\n'
+            '[[features.mcp.config.oauth.connector_presets]]\n'
+            + ''.join(f'{key}={json.dumps(value)}\n' for key, value in preset.items()))
+        args = ('--sync-presets', target.agent)
+        assert (await operator(*args))['error'] == 'expected_agent_required'
+        assert (await operator(*args, '--did-sha256', 'A' * 64))['error'] == 'invalid_agent_digest'
+        assert (await operator(*args, '--did-sha256', other.did_sha256))['error'] == 'agent_changed'
+        current = await operator(*args, '--did-sha256', target.did_sha256, check=True)
+        assert current['ready'] and current['presets'] == 'current'
+        (directory / 'kestrel.toml').write_text('[features.mcp.config.oauth]\nenabled=true\nconnector_presets=[]\n')
+        applied = await operator(*args, '--did-sha256', target.did_sha256)
+        assert applied['ready'] and applied['presets'] == 'applied'
+        assert (await b.feature.get_config())['oauth']['connector_presets'] == []
         assert b.feature._remote_connections[name] is record and record.tools_current
         assert await recover(check=True) == ['connected']
         assert (await b.client.delete('/api/mcp/oauth/connections/' + name)).status_code == 200
