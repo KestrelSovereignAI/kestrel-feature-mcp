@@ -558,12 +558,13 @@ version negotiation selects `2026-07-28` with modern servers and a mutually
 supported published revision with other servers. Tool listings expose the
 selected `protocol_version`. Container servers must expose MCP at `/mcp`; the
 standalone HTTP+SSE transport and gateway `transport="sse"` selection have been
-removed. Docker MCP Gateway v0.44.3 negotiates `2025-11-25` and supports
-ordinary tool calls, including the catalog's `time` server. The gateway
+removed. Docker MCP Gateway v0.44.3 negotiated `2025-11-25` and ran the
+Docker catalog's `get_current_time` tool in Kestrel. The gateway
 rejects forced `2026-07-28` requests. Features requiring newer capabilities
 must check the negotiated connection. The upstream repository is archived.
 [Docker Gateway release](https://github.com/docker/mcp-gateway/releases/tag/v0.44.3)
 · [Kestrel #3683](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3683)
+
 Gateway server lists describe requested configuration; observed tools do not
 prove readiness of every requested server. A call that loses its response or
 times out has an unconfirmed execution outcome, because the server may have
