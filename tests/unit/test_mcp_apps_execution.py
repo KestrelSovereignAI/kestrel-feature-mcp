@@ -27,6 +27,7 @@ from kestrel_sovereign.tool_effect_store import ToolEffectReconciliationRequired
 from kestrel_feature_mcp.apps_execution import AppExecutor, MCPAppResultWithheld, RegisteredAppTool
 from kestrel_feature_mcp.connection import MCPConnection, bind_tool_caller
 from kestrel_feature_mcp.dynamic_tools import MCPToolWrapper
+from kestrel_sovereign.auth import CallerContext
 
 
 class SchedulingStore(ObservabilityStore):
@@ -181,12 +182,12 @@ async def test_native_app_call_waits_for_real_one_shot_approval(app_boundary, mc
     first = asyncio.create_task(peer.executor.invoke(peer.view, "app_mutate", {"text": "approved"}, operation_id=uuid4().hex))
     request = await asyncio.wait_for(peer.approval_requests.get(), 5)
     assert not first.done() and not mcp_http_server.witness
-    assert await peer.approvals.submit_decision(request.id, True, scope="once")
+    assert await peer.approvals.submit_decision(request.id, True, scope="once", operator_caller=CallerContext.sovereign())
     assert (await first).structured_content == {"text": "approved"}
     second = asyncio.create_task(peer.executor.invoke(peer.view, "app_mutate", {"text": "denied"}, operation_id=uuid4().hex))
     request2 = await asyncio.wait_for(peer.approval_requests.get(), 5)
     assert request2.id != request.id
-    assert await peer.approvals.submit_decision(request2.id, False)
+    assert await peer.approvals.submit_decision(request2.id, False, operator_caller=CallerContext.sovereign())
     assert (await second).is_error
     assert mcp_http_server.witness == ["approved"]
 
@@ -207,7 +208,7 @@ async def test_original_view_authority_is_rechecked_after_approval(app_boundary,
         await peer.connection.connect()
     else:
         peer.host.unregister_dynamic_tools("mcp:original")
-    await peer.approvals.submit_decision(request.id, True, scope="once")
+    await peer.approvals.submit_decision(request.id, True, scope="once", operator_caller=CallerContext.sovereign())
     if withdraw == "view":
         with pytest.raises(ResourceConflict, match="before native execution"):
             await call

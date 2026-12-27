@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from kestrel_sovereign.features.security.permissions import PermissionLevel
 
 from tests.browser.conftest import REPOSITORY
+from kestrel_sovereign.auth import CallerContext
 
 
 pytestmark = [pytest.mark.apps_browser, pytest.mark.timeout(60), pytest.mark.parametrize("mcp_http_server", [{
@@ -95,9 +96,9 @@ async def test_core_chat_renders_native_apps_and_retires_their_original_views(
                             assert (request.feature_name, request.tool_name) == ('mcp:composition', source.binding.name)
                             assert not event.done(), 'Browser App completed ahead of its original approval'
                             if previous is not None:
-                                assert not await b.queue.submit_decision(previous.id, True, scope='once')
+                                assert not await b.queue.submit_decision(previous.id, True, scope='once', operator_caller=CallerContext.sovereign())
                                 assert mcp_http_server.witness == expected
-                            assert await b.queue.submit_decision(request.id, approved, scope='once')
+                            assert await b.queue.submit_decision(request.id, approved, scope='once', operator_caller=CallerContext.sovereign())
                             previous = request
                             if approved:
                                 expected.append('browser-app-once')

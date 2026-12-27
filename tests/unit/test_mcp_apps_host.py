@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from kestrel_sovereign import server
 from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
 from kestrel_sovereign.agent.parts import part_collector
-from kestrel_sovereign.auth import caller_context_scope
+from kestrel_sovereign.auth import CallerContext, caller_context_scope
 from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
 from kestrel_sovereign.features.security.hooks import SecurityHook
 from kestrel_sovereign.features.security.permissions import PermissionLevel, PermissionStore
@@ -241,9 +241,9 @@ async def test_unmount_and_connection_close_cancel_pending_approval_without_nati
         assert not b.feature._apps_publications._views
         response = await asyncio.wait_for(call, 5)
         assert response.status_code == 404, response.text
-        decision = await b.queue.submit_decision(approval.id, True, scope="once")
+        decision = await b.queue.submit_decision(approval.id, True, scope="once", operator_caller=CallerContext.sovereign())
         assert decision.awaiter_gone is True
-        assert not await b.queue.submit_decision(approval.id, True, scope="once")
+        assert not await b.queue.submit_decision(approval.id, True, scope="once", operator_caller=CallerContext.sovereign())
         assert mcp_http_server.witness == ["initial-once"]
     finally:
         b.queue.cancel_all()

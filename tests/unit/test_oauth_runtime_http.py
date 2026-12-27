@@ -27,6 +27,7 @@ from tests.http_peers import serve_http
 from tests.unit.test_oauth_acceptance_http import oauth_peers as oauth_peers
 from tests.unit.test_oauth_credentials import credential_boundary as credential_boundary
 from tests.unit.test_oauth_production_acquisition_http import approve
+from kestrel_sovereign.auth import CallerContext
 
 
 pytestmark = [pytest.mark.parametrize('mcp_http_server', [{'tls': True, 'oauth': {}}], indirect=True),
@@ -1222,8 +1223,8 @@ async def test_native_model_one_shot_approval_race_cannot_authorize_the_next_cal
         assert not [json.loads(body) for _, body in b.peer.resource.requests if body
             and json.loads(body).get('method') == 'tools/call']
         accepted = await asyncio.gather(
-            b.approvals.submit_decision(request.id, True, scope='once'),
-            b.approvals.submit_decision(request.id, True, scope='once'),
+            b.approvals.submit_decision(request.id, True, scope='once', operator_caller=CallerContext.sovereign()),
+            b.approvals.submit_decision(request.id, True, scope='once', operator_caller=CallerContext.sovereign()),
         )
         assert sorted(decision.in_memory for decision in accepted) == [False, True]
         assert all(decision.persisted and not decision.awaiter_gone
@@ -1231,13 +1232,13 @@ async def test_native_model_one_shot_approval_race_cannot_authorize_the_next_cal
         result = await asyncio.wait_for(first, 5)
         assert result.status_code == 200, result.text
         assert b.peer.resource.witness == ['owned-effect']
-        assert not await b.approvals.submit_decision(request.id, True, scope='once')
+        assert not await b.approvals.submit_decision(request.id, True, scope='once', operator_caller=CallerContext.sovereign())
         second = asyncio.create_task(b.client.post('/api/owned-credential-call', params={'mode': lane}))
         calls.append(second)
         following = await asyncio.wait_for(b.approval_requests.get(), 5)
         assert following.id != request.id and not second.done()
         assert b.peer.resource.witness == ['owned-effect']
-        assert await b.approvals.submit_decision(following.id, False)
+        assert await b.approvals.submit_decision(following.id, False, operator_caller=CallerContext.sovereign())
         refused = await asyncio.wait_for(second, 5)
         assert refused.status_code == 200 and refused.json()['success'] is False
         assert b.peer.resource.witness == ['owned-effect']
