@@ -19,7 +19,7 @@ from kestrel_sdk.security.outbound import assert_safe_url
 from kestrel_sovereign.features.security.permissions import PermissionLevel
 from kestrel_feature_mcp.connection import bind_tool_caller
 from fastapi import Request
-from kestrel_sovereign.auth import caller_context_scope
+from kestrel_sovereign.auth import CallerContext, caller_context_scope
 from kestrel_feature_mcp.oauth_grants import OAuthGrantTokens
 from tests.unit.test_oauth_grants import install_grant
 
@@ -342,10 +342,10 @@ async def test_reopened_hosts_resume_original_sql_custody_on_a_fresh_binding_and
         try:
             approval = await asyncio.wait_for(b.approval_requests.get(), 5)
             assert not operation.done() and peer.calls == []
-            assert await b.approvals.submit_decision(approval.id, True, scope='once')
+            assert await b.approvals.submit_decision(approval.id, True, scope='once', operator_caller=CallerContext.sovereign())
             result = await asyncio.wait_for(operation, 5)
             assert result.status_code == 200 and result.json()['state'] == 'RESOLVED', result.text
-            assert not await b.approvals.submit_decision(approval.id, True, scope='once')
+            assert not await b.approvals.submit_decision(approval.id, True, scope='once', operator_caller=CallerContext.sovereign())
         finally:
             b.approvals.cancel_all()
             await asyncio.gather(operation, return_exceptions=True)
