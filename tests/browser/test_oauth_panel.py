@@ -8,6 +8,7 @@ from pathlib import Path
 import kestrel_sovereign
 from kestrel_sovereign import server
 from kestrel_sovereign.features.security.permissions import PermissionLevel
+from kestrel_sovereign.mcp_oauth import MCPOAuthHost
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 import pytest
@@ -64,13 +65,12 @@ async def native_console_browser(oauth_runtime, monkeypatch):
     return b
 
 
-@pytest.mark.parametrize('one_click', [False, True])
+@pytest.mark.parametrize('one_click', [False, True]
+    if getattr(MCPOAuthHost, 'supports_connect_after_authorization', False) else [False])
 async def test_console_panel_native_consent_refresh_governed_effect_and_local_disconnect(
     native_console_browser, tmp_path, one_click,
 ):
     b = native_console_browser
-    if one_click and not getattr(b.host, 'supports_connect_after_authorization', False):
-        pytest.skip('Core does not yet support Connect on consent')
     repository = Path(__file__).resolve().parents[2]
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'PLAYWRIGHT_BROWSERS_PATH') if key in os.environ}
     screenshot = tmp_path / 'native-oauth-panel.png'
