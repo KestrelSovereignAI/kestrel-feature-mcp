@@ -28,6 +28,11 @@ pytestmark = [pytest.mark.apps_browser, pytest.mark.timeout(60),
 async def native_console_browser(oauth_runtime, monkeypatch):
     b = oauth_runtime
     monkeypatch.setattr(server, 'SERVE_UI', True)
+    await b.feature.set_config({'oauth': {'connector_presets': [
+        b.catalog_preset | {'category': 'Productivity'},
+        b.catalog_preset | {'name': 'example.com/second', 'title': 'Second test app',
+                            'url': b.catalog_preset['url'] + '/second', 'category': 'Developer'},
+    ]}})
 
     @b.app.get('/')
     async def page():
@@ -59,10 +64,13 @@ async def native_console_browser(oauth_runtime, monkeypatch):
     return b
 
 
+@pytest.mark.parametrize('one_click', [False, True])
 async def test_console_panel_native_consent_refresh_governed_effect_and_local_disconnect(
-    native_console_browser, tmp_path,
+    native_console_browser, tmp_path, one_click,
 ):
     b = native_console_browser
+    if one_click and not getattr(b.host, 'supports_connect_after_authorization', False):
+        pytest.skip('Core does not yet support Connect on consent')
     repository = Path(__file__).resolve().parents[2]
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'PLAYWRIGHT_BROWSERS_PATH') if key in os.environ}
     screenshot = tmp_path / 'native-oauth-panel.png'
@@ -70,7 +78,8 @@ async def test_console_panel_native_consent_refresh_governed_effect_and_local_di
         b.app.state.mcp_oauth_policy.console_origin, str(screenshot), cwd=repository, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        child.stdin.write((json.dumps({'key': b.key, 'server': b.peer.selection.server_url}) + '\n').encode())
+        child.stdin.write((json.dumps({'key': b.key, 'server': b.peer.selection.server_url,
+                                      'one_click': one_click}) + '\n').encode())
         await child.stdin.drain()
         phase = await asyncio.wait_for(child.stdout.readline(), 25)
         if not phase:
@@ -92,9 +101,10 @@ async def test_console_panel_native_consent_refresh_governed_effect_and_local_di
         assert [tuple(row) for row in rows] == [('credential-chat', 'success')]
         assert b.peer.requests.count(('GET', '/authorize')) == 1
         assert b.peer.requests.count(('POST', '/token')) == 2
-        assert b.peer.wire.state.registry_requests == [
+        expected_registry_queries = [] if one_click else [
             (' owned ', None), (' owned ', 'owned cursor:+/?&='), ('broken', None),
         ]
+        assert b.peer.wire.state.registry_requests == expected_registry_queries
         assert not b.feature._remote_connections
         assert (await b.host.database.fetch_one('SELECT ciphertext FROM mcp_oauth_credential_slots'))[0] is None
         assert screenshot.stat().st_size > 0

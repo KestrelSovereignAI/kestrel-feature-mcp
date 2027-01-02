@@ -66,9 +66,11 @@ async def oauth_runtime(credential_boundary, tmp_path):
         yield b
 
 
-async def complete_authorization(b, *, headers=None):
-    response = await b.client.post('/api/mcp/oauth/authorizations', json={
-        'server_url': b.peer.selection.server_url, 'scopes': ['read']}, headers=headers)
+async def complete_authorization(b, *, headers=None, connect_after_authorization=False):
+    body = {'server_url': b.peer.selection.server_url, 'scopes': ['read']}
+    if connect_after_authorization:
+        body['connect_after_authorization'] = True
+    response = await b.client.post('/api/mcp/oauth/authorizations', json=body, headers=headers)
     assert response.status_code == 200, response.text
     started = response.json()
     state = parse_qs(urlsplit(started['authorization_url']).query)['state'][0]
@@ -110,6 +112,23 @@ async def test_actual_core_consent_connect_governed_call_and_opaque_enablement(o
         'url': b.peer.selection.server_url, 'grant': b.runtime._credentials[name].slot_id}
     rows = (await b.client.get('/api/mcp/oauth/connections')).json()['connections']
     assert len(rows) == 1 and rows[0]['state'] == 'connected'
+
+
+@pytest.mark.parametrize('connect_after_authorization', [False, True])
+async def test_consent_only_mounts_tools_when_the_user_requested_connect(
+    oauth_runtime, connect_after_authorization,
+):
+    b = oauth_runtime
+    if connect_after_authorization and not getattr(b.host, 'supports_connect_after_authorization', False):
+        pytest.skip('Core does not yet support Connect on consent')
+    received = await complete_authorization(b, connect_after_authorization=connect_after_authorization)
+    assert received.status_code == 200, received.text
+    row = received.json()
+    assert row['connected'] is connect_after_authorization
+    assert row['state'] == ('connected' if connect_after_authorization else 'authorized')
+    assert bool(b.feature._remote_connections) is connect_after_authorization
+    assert (await b.client.get('/api/mcp/oauth/connections')).json() == {'connections': [row]}
+    assert b.peer.resource.witness == []
 
 
 @pytest.mark.parametrize('delivery', ['native-json', 'stream', 'handshake-advertisement',

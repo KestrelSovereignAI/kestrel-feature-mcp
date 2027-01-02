@@ -86,8 +86,8 @@ class IntentTokenStorage:
                 or (tokens.expires_in is not None
                     and (type(tokens.expires_in) is not int or tokens.expires_in < 0))):
             raise GrantRejected('OAuth token receipt changed its original approved grant')
-        if self.policy.google is not None and (not tokens.refresh_token or not tokens.expires_in):
-            raise GrantRejected('Google did not issue a refreshable offline grant')
+        if self.policy.registered_client is not None and (not tokens.refresh_token or not tokens.expires_in):
+            raise GrantRejected('The provider did not issue a refreshable offline grant')
         expires_at = None if tokens.expires_in is None else time.time() + tokens.expires_in
         receipt = OAuthGrantTokens(tokens.access_token, tokens.refresh_token, expires_at, granted)
         self.check()
@@ -210,9 +210,9 @@ class AuthorizationOperation:
         from mcp.shared.auth import OAuthToken
         from pydantic import ValidationError
 
-        google = self.policy.google
-        client_auth = ({'token_endpoint_auth_method': 'none'} if google is None
-                       else google.token_auth_parameters())
+        registered_client = self.policy.registered_client
+        client_auth = ({'token_endpoint_auth_method': 'none'} if registered_client is None
+                       else registered_client.token_auth_parameters())
         async with AsyncOAuth2Client(client_id=self.identity.client_id,
                 redirect_uri=self.identity.redirect_uri, **client_auth,
                 code_challenge_method='S256', **http_options,
@@ -228,10 +228,10 @@ class AuthorizationOperation:
                 client.redirect_uri = self.policy.selection.redirect_uri
             client.scope = scope
             verifier = generate_token(64)
-            resource = {'resource': self.policy.selection.resource} if google is None else {}
+            resource = self.policy.selection.resource_parameters()
             options = {'prompt': 'consent'} if 'offline_access' in scope.split() else {}
-            if google is not None:
-                options = {'access_type': 'offline', 'prompt': 'consent'}
+            if registered_client is not None:
+                options = dict(registered_client.authorization_parameters)
             url, state = client.create_authorization_url(authorization_endpoint,
                 code_verifier=verifier, **resource, **options)
             await self._redirect(url)
@@ -259,7 +259,7 @@ class AuthorizationOperation:
         from .oauth_policy import _origin
         self._check()
         metadata = auth = None
-        if self.policy.google is None:
+        if self.policy.registered_client is None:
             origin = _origin(self.identity.client_id)
             self._identity_transport = BudgetedTransport(OriginPinnedTransport(lambda: {origin}),
                 self.budgets['response_max_bytes'], self.budgets['network_seconds'])

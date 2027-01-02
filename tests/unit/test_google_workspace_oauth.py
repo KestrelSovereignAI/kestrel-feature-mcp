@@ -134,7 +134,7 @@ def test_workspace_requires_its_specific_host_registration(change):
     identity = {"registered_clients": [] if change is None else [original | change],
                 "client_document": {"redirect_uris": [CALLBACK]}}
     with pytest.raises(GrantRejected, match="Configure the host registration"):
-        OAuthRuntime._google_client(resource, identity)
+        OAuthRuntime._registered_client(resource, identity)
 
 
 @pytest.mark.parametrize("change", [None, "registration", "client_id", "redirect_uri", "scopes"])
@@ -169,15 +169,15 @@ def test_one_google_secret_cannot_authenticate_two_registered_clients():
              "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT, "client_id": CLIENT_ID}
     second = first | {"server_urls": [drive], "client_id": "different.apps.googleusercontent.com"}
     with pytest.raises(GrantRejected, match="share one registered client"):
-        OAuthRuntime._google_registration(gmail, {"registered_clients": [first, second]})
+        OAuthRuntime._registered_adapter(gmail, {"registered_clients": [first, second]})
 
 
 def test_registered_non_workspace_resource_cannot_use_the_google_client():
     url = "https://other.example/mcp"
     registration = {"server_urls": [url], "issuer": GOOGLE_ISSUER, "resource_parameter": False,
                     "authorization_endpoint": GOOGLE_AUTHORIZATION_ENDPOINT, "client_id": CLIENT_ID}
-    with pytest.raises(GrantRejected, match="Registered OAuth is supported only for Google Workspace"):
-        OAuthRuntime._google_client(url, {"registered_clients": [registration]})
+    with pytest.raises(GrantRejected, match="No registered OAuth adapter supports this MCP resource"):
+        OAuthRuntime._registered_client(url, {"registered_clients": [registration]})
 
 
 async def owned_console(owners, create_agent, path, key, url, *, registered=True):
@@ -268,7 +268,7 @@ async def refresh_child(config):
         opened = await store.read_tokens(original)
         assert opened.tokens.is_expired(time.time())
         google = GoogleWorkspaceClient.from_registration(CLIENT_ID, CALLBACK)
-        refresher = OAuthRefresher(store, BUDGET, close_seconds=4, google=google)
+        refresher = OAuthRefresher(store, BUDGET, close_seconds=4, registered_client=google)
         owners.push_async_callback(refresher.retire)
         expected_state = config["refresh_error_state"]
         if expected_state is not None:
@@ -508,11 +508,11 @@ async def test_registered_google_code_and_refresh(product, mutation, owned_oauth
             "issuer": "changed the selected issuer",
             "token_endpoint": "endpoints changed their registered binding",
             "authorization_endpoint": "endpoints changed their registered binding",
-            "no_refresh_grant": "requires authorization code and refresh grants",
-            "omitted_grant_types": "requires authorization code and refresh grants",
+            "no_refresh_grant": "require authorization code and refresh grants",
+            "omitted_grant_types": "require authorization code and refresh grants",
             "wrong_auth_method": "does not advertise registered-client token authentication",
-            "wrong_resource": "requires its exact Workspace resource",
-            "wrong_resource_issuer": "requires its exact Workspace resource",
+            "wrong_resource": "requires its exact resource",
+            "wrong_resource_issuer": "requires its exact resource",
         }.get(mutation)
         if discovery_error is not None:
             with pytest.raises(GrantRejected, match=discovery_error):

@@ -21,7 +21,7 @@ from .oauth_refresh import OAuthRefresher
 class OAuthConnectionCredential:
     """Grant metadata is attribution; only the original Core lease authorizes use."""
 
-    def __init__(self, store, snapshot, lease, budgets, *, close_seconds, withdraw, google=None,
+    def __init__(self, store, snapshot, lease, budgets, *, close_seconds, withdraw, registered_client=None,
                  issuer_redirect_uri=None):
         binding = snapshot.binding
         if (binding.agent_did != lease.agent_id or binding.principal_id != lease.principal_id
@@ -35,7 +35,7 @@ class OAuthConnectionCredential:
         self.withdrawal_reason = None
         self.retired = False
         self._refresh = None
-        self._google = google
+        self._registered_client = registered_client
         self._issuer_redirect_uri = issuer_redirect_uri
         self._admission = asyncio.Lock()
 
@@ -115,7 +115,7 @@ class OAuthConnectionCredential:
                         if self._refresh is not None:
                             raise GrantRejected('The original OAuth refresh still needs retirement')
                         self._refresh = OAuthRefresher(self.store, self.budgets, close_seconds=self.close_seconds,
-                                                      google=self._google, issuer_redirect_uri=self._issuer_redirect_uri)
+                            registered_client=self._registered_client, issuer_redirect_uri=self._issuer_redirect_uri)
                         try:
                             snapshot = await self._refresh.run(self.snapshot, check)
                         except BaseException as error:

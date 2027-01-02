@@ -53,12 +53,14 @@ def _selectable_url(url):
 
 
 class ConnectorPreset(BaseModel):
-    """An operator-supplied endpoint and scopes that prefill the consent form."""
+    """An operator-supplied application, endpoint and approved scope ceiling."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     name: str = Field(min_length=1, max_length=MAX_CONNECTOR_NAME)
     title: str = Field(min_length=1, max_length=128)
     description: str = Field(default="", max_length=500)
+    category: str | None = Field(default=None, min_length=1, max_length=64,
+                                 exclude_if=lambda value: value is None)
     url: str = Field(max_length=MAX_CONNECTOR_URL)
     scopes: list[Annotated[str, StringConstraints(
         max_length=256, pattern=r"^[\x21\x23-\x5B\x5D-\x7E]+$",
@@ -154,12 +156,13 @@ def connector_catalog_router(registry, configured_presets, current_host_check):
         try:
             with service.bind(request, require_csrf=False) as authentication:
                 check_host = current_host_check(request)
-                check_host()
+                host = check_host()
                 if q is None:
                     if cursor is not None:
                         raise HTTPException(status_code=422, detail="Search before requesting another page.")
                     return {"connectors": [preset.model_dump() for preset in configured_presets()],
-                            "next_cursor": None, "connect_renews_lease": True, "live_presets": True}
+                            "next_cursor": None, "connect_renews_lease": True, "live_presets": True,
+                            "connect_after_authorization": getattr(host, "supports_connect_after_authorization", False) is True}
                 if len(q.strip()) < 3:
                     raise HTTPException(status_code=422, detail="Enter at least three characters.")
                 page = await registry().search(q, cursor=cursor)

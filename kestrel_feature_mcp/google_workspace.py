@@ -1,11 +1,6 @@
 """Registered OAuth profile for Google's official Workspace MCP resources."""
 
-from dataclasses import dataclass, field
-import os
-import re
-import stat
-
-from pydantic import SecretStr
+from .registered_oauth import RegisteredOAuthClient
 
 
 GOOGLE_ISSUER = "https://accounts.google.com"
@@ -28,31 +23,16 @@ WORKSPACE_SCOPES = {
 }
 
 
-@dataclass(frozen=True)
-class GoogleWorkspaceClient:
-    client_id: str
-    redirect_uri: str
-    secret: SecretStr = field(repr=False)
-
-    def token_auth_parameters(self) -> dict[str, str]:
-        return {"token_endpoint_auth_method": GOOGLE_TOKEN_AUTH_METHOD,
-                "client_secret": self.secret.get_secret_value()}
-
-    @classmethod
-    def from_registration(cls, client_id: str, redirect_uri: str):
-        if not re.fullmatch(r"[A-Za-z0-9_-]+\.apps\.googleusercontent\.com", client_id):
-            raise ValueError("Google Workspace requires a registered Google OAuth client ID")
-        path = os.environ.get(GOOGLE_CLIENT_SECRET_FILE)
-        if not path:
-            raise ValueError(f"Configure the Google client secret with {GOOGLE_CLIENT_SECRET_FILE}")
-        try:
-            nonblocking = getattr(os, "O_NONBLOCK", 0)
-            with open(path, "rb", opener=lambda path, flags: os.open(path, flags | nonblocking)) as source:
-                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                    raise OSError("Expected a regular file")
-                secret = source.read(514).decode("ascii").removesuffix("\n")
-        except (OSError, UnicodeError, ValueError):
-            raise ValueError("The registered Google client secret file could not be read") from None
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", secret):
-            raise ValueError("The registered Google client secret file is invalid")
-        return cls(client_id, redirect_uri, SecretStr(secret))
+class GoogleWorkspaceClient(RegisteredOAuthClient):
+    provider = "Google"
+    issuer = GOOGLE_ISSUER
+    issuer_aliases = frozenset({GOOGLE_ISSUER + "/"})
+    authorization_endpoint = GOOGLE_AUTHORIZATION_ENDPOINT
+    token_endpoint = GOOGLE_TOKEN_ENDPOINT
+    token_auth_method = GOOGLE_TOKEN_AUTH_METHOD
+    secret_file_env = GOOGLE_CLIENT_SECRET_FILE
+    client_id_pattern = r"[A-Za-z0-9_-]+\.apps\.googleusercontent\.com"
+    secret_pattern = r"[A-Za-z0-9_-]{1,512}"
+    scope_limits = WORKSPACE_SCOPES
+    resource_parameter = False
+    authorization_parameters = (("access_type", "offline"), ("prompt", "consent"))

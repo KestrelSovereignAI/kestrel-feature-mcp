@@ -3,6 +3,68 @@
     color: var(--text-primary);
 }
 .mcp-connectors-panel > p { margin: 0.75rem 0; }
+.mcp-connectors-panel > p:empty { display: none; }
+.mcp-connectors-panel details {
+    border-top: 1px solid var(--border-color);
+    margin-top: 1.25rem;
+    padding-top: 0.875rem;
+}
+.mcp-connectors-panel summary { cursor: pointer; font-weight: 600; }
+.mcp-connectors-panel summary + button,
+.mcp-connectors-panel details > button { margin-top: 0.75rem; }
+.mcp-apps-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin-bottom: 1.25rem;
+}
+.mcp-apps-heading h2 { margin: 0; }
+.mcp-apps-agent { color: var(--text-secondary); }
+.mcp-apps-filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(9rem, 15rem);
+    gap: 1rem;
+    margin-bottom: 1rem;
+}
+.mcp-apps-filters [hidden] { display: none; }
+.mcp-apps-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.875rem;
+}
+.mcp-app-card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 0.875rem;
+    padding: 1rem;
+    border: 1px solid var(--border-color);
+    border-radius: 0.75rem;
+    background: var(--bg-secondary);
+    overflow-wrap: anywhere;
+}
+.mcp-app-mark {
+    display: grid;
+    place-items: center;
+    width: 2.25rem;
+    aspect-ratio: 1;
+    border-radius: 0.625rem;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    font-weight: 600;
+}
+.mcp-app-card h3 { margin: 0 0 0.25rem; font-size: 1rem; }
+.mcp-app-card p { margin: 0; color: var(--text-secondary); font-size: 0.875rem; }
+.mcp-app-connected {
+    align-self: center;
+    padding: 0.25rem 0.5rem;
+    border-radius: 0.5rem;
+    background: color-mix(in srgb, var(--success) 15%, var(--bg-secondary));
+    font-size: 0.875rem;
+    font-weight: 600;
+}
 .mcp-connectors-panel form {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -10,7 +72,7 @@
     margin: 1.5rem 0 1rem;
 }
 .mcp-oauth-field { display: grid; gap: 0.5rem; }
-.mcp-oauth-field input {
+.mcp-oauth-field input, .mcp-oauth-field select {
     min-width: 0;
     width: 100%;
     box-sizing: border-box;
@@ -45,7 +107,11 @@
 .mcp-connector-card p { margin: 0.5rem 0; }
 .mcp-connector-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1rem; }
 .mcp-connector-card + button { margin-top: 1rem; }
+@media (max-width: 48rem) {
+    .mcp-apps-grid { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 42rem) {
+    .mcp-apps-filters,
     .mcp-connectors-panel form,
     .mcp-connectors-panel .mcp-connector-search { grid-template-columns: minmax(0, 1fr); }
 }
