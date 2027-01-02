@@ -300,6 +300,7 @@ class MCPHostFeatureMixin(MCPAppsFeatureMixin):
             if self._oauth_host is not host or self._oauth_settings is not settings:
                 raise MCPFeatureClosingError('Original MCP OAuth catalog has been replaced')
             host._require_live(request)
+            return host
 
         return check
 

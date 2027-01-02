@@ -13,7 +13,6 @@ from mcp.shared.auth import OAuthToken
 from pydantic import ValidationError
 
 from ._lifecycle import join_maintenance, run_cleanup_steps
-from .google_workspace import GOOGLE_TOKEN_ENDPOINT
 from .http_limits import IDENTITY_ACCEPT_ENCODING
 from .oauth_grants import OAuthGrantRejected, OAuthGrantTokens
 from .oauth_http import BudgetedTransport, OriginPinnedTransport, stateless_oauth_cookies
@@ -28,7 +27,7 @@ class OAuthRefresher:
     This object remains owned until its original transport closes.
     """
 
-    def __init__(self, store, budgets, *, close_seconds, remaining_seconds=None, google=None,
+    def __init__(self, store, budgets, *, close_seconds, remaining_seconds=None, registered_client=None,
                  issuer_redirect_uri=None):
         self.store, self.budgets = store, dict(budgets)
         self._started = False
@@ -39,7 +38,7 @@ class OAuthRefresher:
         self._owner = None
         self._retiring = False
         self._remaining_seconds = remaining_seconds
-        self._google = google
+        self._registered_client = registered_client
         self._issuer_redirect_uri = issuer_redirect_uri
 
     async def run(self, snapshot, check):
@@ -63,7 +62,7 @@ class OAuthRefresher:
                            and binding.redirect_uri == self._issuer_redirect_uri(binding.issuer))
         selected = GrantSelection(binding.server_url, binding.resource, binding.issuer,
             binding.protected_metadata, binding.authorization_metadata, binding.client_id,
-            binding.redirect_uri, tokens.scopes, self._google, registered_with=binding.registered_with,
+            binding.redirect_uri, tokens.scopes, self._registered_client, registered_with=binding.registered_with,
             issuer_redirect=issuer_redirect)
 
         async def begin_exchange():
@@ -93,7 +92,7 @@ class OAuthRefresher:
                 raise
 
         async def rejected(code, definite):
-            if self._remaining_seconds is None and self._google is None:
+            if self._remaining_seconds is None and self._registered_client is None:
                 check()
                 await self.store.reject_refresh(self._claim)
             elif definite:
@@ -109,11 +108,10 @@ class OAuthRefresher:
             response_max_bytes=self.budgets['response_max_bytes'])
         origins = {_origin(binding.server_url, allow_query=True), _origin(binding.issuer)}
         client_auth = {'token_endpoint_auth_method': 'none'}
-        resource = {'resource': binding.resource}
-        if self._google is not None:
-            origins.add(_origin(GOOGLE_TOKEN_ENDPOINT))
-            client_auth = self._google.token_auth_parameters()
-            resource = {}
+        resource = selected.resource_parameters()
+        if self._registered_client is not None:
+            origins.add(_origin(self._registered_client.token_endpoint))
+            client_auth = self._registered_client.token_auth_parameters()
         self._transport = BudgetedTransport(OriginPinnedTransport(lambda: origins),
             self.budgets['response_max_bytes'], self.budgets['network_seconds'])
         saved = {'access_token': tokens.access_token, 'refresh_token': tokens.refresh_token,
@@ -138,7 +136,7 @@ class OAuthRefresher:
                 granted = tokens.scopes if receipt.scope is None else frozenset(receipt.scope.split())
                 if (not granted or not granted <= tokens.scopes
                         or (receipt.expires_in is not None and receipt.expires_in < 0)
-                        or (self._google is not None and not receipt.expires_in)):
+                        or (self._registered_client is not None and not receipt.expires_in)):
                     raise GrantRejected('OAuth refresh changed its original approved grant')
                 expiry = None if receipt.expires_in is None else time.time() + receipt.expires_in
                 fresh = OAuthGrantTokens(receipt.access_token, receipt.refresh_token, expiry, granted)

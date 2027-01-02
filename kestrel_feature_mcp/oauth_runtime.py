@@ -18,9 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from ._lifecycle import run_cleanup_steps
 from .connection import connection_lifecycle
 from .connector_catalog import ConnectorPreset
-from .google_workspace import (
-    GOOGLE_AUTHORIZATION_ENDPOINT, GOOGLE_ISSUER, WORKSPACE_SCOPES, GoogleWorkspaceClient,
-)
+from .google_workspace import GoogleWorkspaceClient
 from .oauth_acquisition import AuthorizationOperation
 from .oauth_credentials import OAuthConnectionCredential
 from .oauth_grants import OAuthGrantRejected, OAuthGrantStore, OAuthRefreshPending
@@ -28,6 +26,8 @@ from .oauth_policy import AdditionalScopeApprovalRequired, ClientIdentity, Grant
 from .oauth_refresh import OAuthRefresher
 from .remote import RemoteMCPError, remote_name_for_url, remote_owner
 from .tool_contract import MCPToolContractSnapshot
+
+_REGISTERED_ADAPTERS = (GoogleWorkspaceClient,)
 
 
 class OAuthSettings(BaseModel):
@@ -59,6 +59,7 @@ class OAuthSettings(BaseModel):
 @dataclass
 class _AuthorizationOwner:
     operation: AuthorizationOperation
+    connect_after_authorization: bool
     retirement: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -99,32 +100,34 @@ class OAuthRuntime:
         return remote_name_for_url(server_url, self.feature._connection_owner_did(), principal_id=principal_id)
 
     @staticmethod
-    def _google_registration(server_url, identity):
+    def _registered_adapter(server_url, identity):
         clients = identity['registered_clients']
         registration = next((client for client in clients
                              if server_url in client['server_urls']), None)
-        if server_url not in WORKSPACE_SCOPES:
+        adapter = next((profile for profile in _REGISTERED_ADAPTERS if server_url in profile.scope_limits), None)
+        if adapter is None:
             if registration is not None:
-                raise GrantRejected('Registered OAuth is supported only for Google Workspace resources')
+                raise GrantRejected('No registered OAuth adapter supports this MCP resource')
             return None
         if (registration is None
-                or registration['issuer'] != GOOGLE_ISSUER
-                or registration['authorization_endpoint'] != GOOGLE_AUTHORIZATION_ENDPOINT
-                or registration['resource_parameter'] is not False):
-            raise GrantRejected('Configure the host registration for this official Google Workspace resource')
-        google_client_ids = {client['client_id'] for client in clients
-            if not WORKSPACE_SCOPES.keys().isdisjoint(client['server_urls'])}
-        if len(google_client_ids) != 1:
-            raise GrantRejected('Google Workspace resources must share one registered client and secret')
-        return registration
+                or registration['issuer'] != adapter.issuer
+                or registration['authorization_endpoint'] != adapter.authorization_endpoint
+                or registration['resource_parameter'] is not adapter.resource_parameter):
+            raise GrantRejected(f'Configure the host registration for this {adapter.provider} resource')
+        client_ids = {client['client_id'] for client in clients
+            if not adapter.scope_limits.keys().isdisjoint(client['server_urls'])}
+        if len(client_ids) != 1:
+            raise GrantRejected(f'{adapter.provider} resources must share one registered client and secret')
+        return adapter, registration
 
     @classmethod
-    def _google_client(cls, server_url, identity):
-        registration = cls._google_registration(server_url, identity)
-        if registration is None:
+    def _registered_client(cls, server_url, identity):
+        selected = cls._registered_adapter(server_url, identity)
+        if selected is None:
             return None
+        adapter, registration = selected
         try:
-            return GoogleWorkspaceClient.from_registration(registration['client_id'],
+            return adapter.from_registration(registration['client_id'],
                 identity['client_document']['redirect_uris'][0])
         except ValueError as error:
             raise GrantRejected(str(error)) from None
@@ -189,12 +192,13 @@ class OAuthRuntime:
             await lease.pace()
         if needs_refresh:
             try:
-                google = self._google_client(original_url, identity)
+                registered_client = self._registered_client(original_url, identity)
             except GrantRejected as error:
                 raise TaskObservationBlocked('credential_unavailable',
                     'The original MCP Task OAuth client is unavailable') from error
             refresh = OAuthRefresher(store, identity, close_seconds=self.settings.close_seconds,
-                remaining_seconds=lease.remaining_seconds, google=google, issuer_redirect_uri=issuer_redirect_uri)
+                remaining_seconds=lease.remaining_seconds, registered_client=registered_client,
+                issuer_redirect_uri=issuer_redirect_uri)
             try:
                 await refresh.run(snapshot, check)
             except GrantRejected as error:
@@ -231,19 +235,21 @@ class OAuthRuntime:
         store = self._store(identity)
         server_url = value['server_url']
         scopes = frozenset(value['scopes'])
-        google = self._google_client(server_url, identity)
-        if google is not None and not scopes <= WORKSPACE_SCOPES[server_url]:
-            raise GrantRejected('Select only the approved read scopes for this Google Workspace service')
+        registered_client = self._registered_client(server_url, identity)
+        if registered_client is not None and not scopes <= registered_client.scope_limits[server_url]:
+            raise GrantRejected('Select only the approved scopes for this registered service')
         name = self._name(server_url, context.principal_id)
         operation = AuthorizationOperation(authorization_handle, store,
             agent_did=self.feature._connection_owner_did(), principal_id=context.principal_id,
             connection_id=name, server_url=server_url, scopes=scopes,
-            identity=google or ClientIdentity(document['client_id'], document['redirect_uris'][0]),
+            identity=registered_client or ClientIdentity(document['client_id'], document['redirect_uris'][0]),
             budgets=identity, check=check, expected=None,
             acknowledge_unknown=value['acknowledge_unknown'], close_seconds=self.settings.close_seconds,
             issuer_redirect_uri=self._issuer_redirect(identity))
         # Register the original handle before any awaited metadata or network work.
-        self._operations[authorization_handle] = _AuthorizationOwner(operation)
+        self._operations[authorization_handle] = _AuthorizationOwner(
+            operation, connect_after_authorization=value.get('connect_after_authorization', False),
+        )
         operation.expected = await store.read_slot(context.principal_id, name)
         check()
         try:
@@ -265,6 +271,9 @@ class OAuthRuntime:
             raise
         await self.retire_authorization(handle)
         check()
+        if owner.connect_after_authorization and snapshot.state == 'active':
+            return await self.connect(context, check, snapshot.binding.connection_id,
+                expected_authorization=snapshot.authorization_identity)
         return self._status(snapshot, self.host.client_identity(context))
 
     async def cancel(self, handle, check):
@@ -289,11 +298,12 @@ class OAuthRuntime:
     @classmethod
     def _identity_matches(cls, binding, identity, issuer_redirect_uri=None):
         document = identity['client_document']
-        registration = cls._google_registration(binding.server_url, identity)
-        if registration is not None:
+        selected = cls._registered_adapter(binding.server_url, identity)
+        if selected is not None:
+            adapter, registration = selected
             return (binding.registered_with is None and binding.issuer == registration['issuer']
                 and binding.client_id == registration['client_id'] and binding.resource == binding.server_url
-                and binding.scopes <= WORKSPACE_SCOPES[binding.server_url]
+                and binding.scopes <= adapter.scope_limits[binding.server_url]
                 and [binding.redirect_uri] == document['redirect_uris'])
         [shared_redirect] = document['redirect_uris']
         return ((binding.registered_with or binding.client_id) == document['client_id']
@@ -374,19 +384,21 @@ class OAuthRuntime:
         async with connection_lifecycle(self._connections, name):
             await self._retire_connection(name, credential)
 
-    async def connect(self, context, check, name, *, refresh=False):
+    async def connect(self, context, check, name, *, refresh=False, expected_authorization=None):
         self._require_open()
         identity, store = self._identity_store(context)
         async with connection_lifecycle(self._connections, name):
             # Re-read under the owner lock. A refresh or local disconnect
             # ahead of us may have replaced the previous revision.
             snapshot = await self._snapshot(store, context, name, check)
+            if expected_authorization is not None and snapshot.authorization_identity != expected_authorization:
+                raise ResourceConflict('The approved MCP authorization changed before it could connect')
             if snapshot.state != 'active':
                 raise GrantRejected('This OAuth grant requires new authorization or explicit local disconnect')
             issuer_redirect_uri = self._issuer_redirect(identity)
             if not self._identity_matches(snapshot.binding, identity, issuer_redirect_uri):
                 raise GrantRejected('The OAuth client identity changed; new authorization is required')
-            google = self._google_client(snapshot.binding.server_url, identity)
+            registered_client = self._registered_client(snapshot.binding.server_url, identity)
             if self.settings.close_seconds >= identity['lease_seconds']:
                 raise GrantRejected('OAuth close budget must be shorter than its host lease')
             if not refresh and self._status(snapshot, identity)['connected']:
@@ -418,7 +430,7 @@ class OAuthRuntime:
 
             credential = OAuthConnectionCredential(store, snapshot, lease, identity,
                 close_seconds=self.settings.close_seconds,
-                withdraw=withdraw, google=google, issuer_redirect_uri=issuer_redirect_uri)
+                withdraw=withdraw, registered_client=registered_client, issuer_redirect_uri=issuer_redirect_uri)
             self._credentials[name] = credential
             self._resource_rejections.pop(name, None)
             ready = False

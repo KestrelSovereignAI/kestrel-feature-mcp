@@ -134,7 +134,7 @@ serve the native callback page and `/js` assets. Core owns the client metadata,
 callback routing, authentication, CSRF and finite connection authority; the
 feature owns encrypted grants and the original native MCP connections.
 
-Enable the feature's OAuth settings before opening **MCP connectors**:
+Enable the feature's OAuth settings before opening **Connect apps**:
 
 ```json
 {"oauth": {"enabled": true}}
@@ -336,7 +336,7 @@ only to Google's token endpoint.
 }
 ```
 
-Select a connector URL with a documented read scope in **MCP connectors** or in
+Select a connector URL with a documented read scope in **Connect apps** or in
 `oauth.connector_presets`. The scope prefix is `https://www.googleapis.com/auth/`.
 
 | Service | Scope for a first read | Tool |
@@ -437,15 +437,23 @@ discovery metadata: they do not install packages, connect to remote endpoints or
 send credentials. SSE definitions remain visible with an unsupported-transport
 label. These discovery tools work without Docker.
 
-In the Console, open **MCP connectors** to search the Registry and select an
-HTTPS endpoint. Host operators can supply quick-setup entries in the MCP feature
-setting <code>oauth.connector_presets</code>. Each entry takes a Registry
-<code>name</code>, a <code>title</code>, a <code>url</code>, the provider's
-<code>scopes</code> as a list, and an optional <code>description</code>. Quick
-setup fills the URL and scopes. Other Registry entries fill the URL and ask for
-the scopes from the provider's documentation. Choose **Authorize connector** to
-start consent, then **Connect** to make the tools available to the selected
-agent. The panel also accepts a custom server URL.
+In the Console, select an agent and open **Connect apps**. Browse or search the
+agent's configured apps. On a Core host that supports connecting on consent,
+choose **Connect**, approve access with the provider, and return to the same
+agent's catalog when the connection is ready.
+
+The agent's `oauth.connector_presets` supplies the catalog. Each preset
+specifies a Registry `name`, a `title`, a `url`, and the provider's
+`scopes`. Use `description` to describe what the app does and `category`
+to let users filter the catalog. A preset needs a working MCP endpoint and
+one of the supported OAuth profiles. Standard MCP OAuth uses discovery.
+Confidential provider clients use a registered adapter and the host's matching
+client registration. Google Workspace is currently the registered adapter.
+
+Use **MCP Registry and custom servers** to discover additional HTTPS endpoints
+and enter scopes from the provider's documentation. The custom flow saves
+consent first. **Manage connections** shows saved and connected grants,
+including the option to connect a saved grant or disconnect it locally.
 
 When an MCP server allows public discovery, **Authorize connector** uses the
 server's published OAuth metadata to start consent. Without a scope hint from
